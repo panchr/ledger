@@ -29,6 +29,7 @@ These come from the project owner and apply to every change.
 | `src/store.rs` | Finding `.ledger/`, resolving partial IDs, parallel loading, atomic saves. |
 | `src/render.rs` | Colors, row and detail views, relative times, JSON shapes. |
 | `src/graph.rs` | Dependency trees and cycle detection. |
+| `src/index.rs` | The derived index in `.ledger/.cache/index`: freshness checks, encoding, rebuilds. |
 | `src/frontmatter.rs` | Fast frontmatter parser; falls back to full YAML for anything unusual. |
 | `src/fixture.rs` | Deterministic generator of realistic fake projects, for benchmarks. |
 | `src/lib.rs` | Exposes the modules above; `main.rs` is a thin CLI on top. |
@@ -43,6 +44,8 @@ These come from the project owner and apply to every change.
   Respect `NO_COLOR` and `CLICOLOR_FORCE` (see `render.rs`).
 - Every list-style command supports `--json` for scripts and agents.
 - Writes are atomic: write a temp file, then rename (`Store::save`).
+- `Store::load_all` returns summaries from the index (no body). Never save a
+  summary: load the issue in full with `load_one`/`load_path` first.
 - Resolve every ID a command takes before changing anything, so a typo never
   leaves a half-applied change.
 - Status values on disk are `open`, `in_progress`, `closed` (`done` is read as

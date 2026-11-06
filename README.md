@@ -133,25 +133,30 @@ mkdir -p .ledger && git mv .tickets .ledger/issues
 
 ## Performance
 
-ledger is built to stay quick on big projects. Every issue file is read in
-parallel, the frontmatter has its own fast parser (with the full YAML parser
-as a fallback for anything unusual), and list output is written in one go.
+ledger is built to stay quick on big projects:
+
+- **An index.** List-style commands read one file, `.ledger/.cache/index`,
+  instead of one file per issue. On each run ledger checks every issue file's
+  size and modified time and re-reads only the ones that changed, so hand
+  edits and `git pull` always show up. The index is ignored by git and safe to
+  delete. The first command in a fresh clone builds it.
+- **Parallel everything.** Checking, reading and decoding all run on every
+  core.
+- **A fast frontmatter parser**, with the full YAML parser as a fallback for
+  anything unusual.
 
 Measured on a 4-core cloud VM with 100,000 generated issues (162 MB, from
-one-line tasks to 118 KB pasted logs), warm file cache, median of 15 runs:
+one-line tasks to 118 KB pasted logs), median of 10 runs:
 
 | Command | Time |
 | --- | --- |
 | `ledger show --raw <ID>` | 3 ms |
 | `ledger start <ID>` | 4 ms |
-| `ledger ready` | 360 ms |
-| `ledger blocked` | 350 ms |
-| `ledger list --all` (all 100k rows) | 450 ms |
-| `ledger dep cycle` | 380 ms |
+| `ledger ready` | 143 ms |
+| `ledger list --all` (all 100k rows) | 195 ms |
+| `ledger ready`, first run in a fresh clone (builds the index) | 366 ms |
 
-Commands that need one issue read one file. Commands that need the whole
-picture spend most of their time opening 100,000 files; on that VM, simply
-`cat`-ing every file takes over a second.
+Set `LEDGER_NO_INDEX=1` to skip the index and read every file.
 
 ### Running the benchmarks
 

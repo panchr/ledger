@@ -52,15 +52,26 @@ fn whole_project(c: &mut Criterion) {
     let spec = common::spec();
     let project = common::project(spec);
     let store = Store { root: project.join(".ledger") };
-    let all = store.load_all().unwrap();
+    let all = store.load_all_files().unwrap();
     let bytes: u64 = all.list.iter().map(|i| i.body.len() as u64).sum();
 
     let mut group = c.benchmark_group(format!("{} issues", spec.count));
     group.sample_size(10).measurement_time(Duration::from_secs(20)).throughput(Throughput::Bytes(bytes));
 
-    group.bench_function("load all (parallel)", |b| b.iter(|| store.load_all().unwrap()));
+    group.bench_function("read every file (parallel)", |b| b.iter(|| store.load_all_files().unwrap()));
     let one_thread = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    group.bench_function("load all (1 thread)", |b| b.iter(|| one_thread.install(|| store.load_all().unwrap())));
+    group.bench_function("read every file (1 thread)", |b| {
+        b.iter(|| one_thread.install(|| store.load_all_files().unwrap()))
+    });
+    let index = ledger::index::index_path(&store);
+    group.bench_function("build the index from scratch", |b| {
+        b.iter(|| {
+            let _ = std::fs::remove_file(&index);
+            ledger::index::load(&store).unwrap()
+        })
+    });
+    ledger::index::load(&store).unwrap();
+    group.bench_function("load via the index (nothing changed)", |b| b.iter(|| ledger::index::load(&store).unwrap()));
 
     group.throughput(Throughput::Elements(spec.count as u64));
     group.bench_function("find ready issues", |b| {
