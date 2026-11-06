@@ -195,3 +195,68 @@ fn edits_show_up_immediately() {
     p.run(&["close", &id]);
     assert!(!p.run(&["list"]).contains(&id));
 }
+
+#[test]
+fn import_builds_a_whole_plan() {
+    let p = Project::new();
+    let existing = p.create("Existing", &[]);
+    let plan = format!(
+        "issues:
+  - key: epic
+    title: Big epic
+    type: epic
+    priority: urgent
+    notes: [First note]
+    related: [{existing}]
+    children:
+      - key: a
+        title: Child A
+      - title: Child B
+        depends-on: [a]
+"
+    );
+    std::fs::write(p.dir.path().join("plan.yaml"), plan).unwrap();
+    let out = p.run(&["import", "plan.yaml", "--json"]);
+    let created: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(created.len(), 3);
+    let id = |key: &str| created.iter().find(|c| c["key"] == key).unwrap()["id"].as_str().unwrap().to_string();
+    let (epic, a) = (id("epic"), id("a"));
+    let b = created.iter().find(|c| c["title"] == "Child B").unwrap()["id"].as_str().unwrap().to_string();
+
+    let epic_file = p.file(&epic);
+    assert!(epic_file.contains("type: epic\npriority: 0\n"));
+    assert!(epic_file.contains("## Notes") && epic_file.contains("First note"));
+    assert!(epic_file.contains(&format!("links: [{existing}]")));
+    assert!(p.file(&existing).contains(&format!("links: [{epic}]")));
+    assert!(p.file(&a).contains(&format!("parent: {epic}")));
+    assert!(p.file(&b).contains(&format!("deps: [{a}]")));
+    assert!(p.run(&["blocked"]).contains(&b));
+}
+
+#[test]
+fn import_checks_everything_before_writing() {
+    let p = Project::new();
+    std::fs::write(p.dir.path().join("plan.yaml"), "- title: Good\n- title: Bad\n  depends-on: [missing]\n").unwrap();
+    p.cmd()
+        .args(["import", "plan.yaml"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("'missing' under depends-on"))
+        .stderr(predicate::str::contains("nothing was created"));
+    assert!(p.run(&["list", "--all"]).trim().is_empty());
+
+    std::fs::write(p.dir.path().join("typo.yaml"), "- title: Typo\n  prority: 1\n").unwrap();
+    p.cmd()
+        .args(["import", "typo.yaml"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown field `prority`"));
+}
+
+#[test]
+fn import_dry_run_writes_nothing() {
+    let p = Project::new();
+    std::fs::write(p.dir.path().join("plan.yaml"), "- title: Only a test\n").unwrap();
+    assert!(p.run(&["import", "plan.yaml", "--dry-run"]).contains("Would create 1 issue"));
+    assert!(p.run(&["list", "--all"]).trim().is_empty());
+}

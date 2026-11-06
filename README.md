@@ -66,9 +66,47 @@ ge9` finds `led-ge9d`.
 | `unlink <ID> <ID>` | Remove a link. |
 | `note <ID> [TEXT]` | Add a timestamped note. Leave out the text to read from stdin. |
 | `edit <ID>` | Open the issue file in `$VISUAL` or `$EDITOR`. |
+| `import <FILE>` | Create many issues at once from a YAML plan. See below. |
 
 Filters work on `list`, `ready`, `blocked`, and `closed`: `--assignee`, `--tag`
 (`-T`), and `--type`.
+
+### Planning many issues at once
+
+After a planning session, write the plan as YAML and import it in one step.
+Sub-issues nest under their parent, and `key`s let issues in the plan refer to
+each other before they have IDs:
+
+```yaml
+issues:
+  - key: auth
+    title: Rework login
+    type: epic
+    priority: high
+    notes:
+      - Security wants tokens rotated daily.
+    children:
+      - key: schema
+        title: Add a sessions table
+      - title: New login page
+        depends-on: [schema]
+  - title: Write the rollout doc
+    depends-on: [auth]
+```
+
+```console
+$ ledger import plan.yaml
+Created 4 issues from plan.yaml
+  led-d9l2    Rework login  epic
+    led-vndj  Add a sessions table
+    led-r4jr  New login page  waits on led-vndj
+  led-vtgv    Write the rollout doc  waits on led-d9l2
+```
+
+ledger checks the whole plan first and reports every problem at once, so a
+typo never leaves half a plan behind. Use `--dry-run` to check without
+writing, and `--json` to get the new IDs by key. `ledger import --help` shows
+every field.
 
 ### Scripts and agents
 
