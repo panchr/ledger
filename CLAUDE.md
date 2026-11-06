@@ -48,3 +48,10 @@ Always squash merge, so each pull request lands on `main` as one commit
 whose message is the PR's title and description. Merge commits usually carry
 an unhelpful "Merge branch ..." subject, so never create one: to bring `main`
 into a branch, rebase onto it instead.
+
+## Pushing
+
+Claude has standing permission to commit and push in this repository,
+including straight to `main`. Small, low-risk changes such as docs and typo
+fixes can go directly to `main`; anything bigger goes through a pull request,
+which Claude may squash merge once it's ready.
