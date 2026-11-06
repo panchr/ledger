@@ -34,16 +34,25 @@ Measured on a 4-core cloud VM, using a generated project of 100,000 issues
 
 | Approach | Time |
 | --- | --- |
-| Read and parse every file, cold file cache | about 9 s |
-| Read and parse every file, warm file cache | about 440 ms |
-| List the folder and check every file's size and mtime, in parallel | about 65 ms |
-| Load from the index, nothing changed | about 100 to 145 ms |
-| First query in a fresh clone (builds the index) | about 0.4 to 1.0 s |
+| Read and parse every file, cold file cache | about 2.2 s |
+| Read and parse every file, warm file cache | about 265 ms |
+| Just read every file (`cat`), warm file cache | about 1.07 s |
+| List the folder and check every file's size and mtime, one thread (`find`) | about 210 ms |
+| Load from the index, nothing changed | about 130 ms |
+| Load from the index, nothing changed, cold file cache | about 280 ms |
+| First query in a fresh clone (builds the index) | about 0.3 s |
+| The same, with a cold file cache | about 2 s |
+
+Each number is the median of at least 10 runs of `ledger ready`, except the
+`cat` and `find` rows, and the cold rows, which are three runs each with the
+file cache dropped first. `cat` is slower than ledger because it reads on
+one thread.
 
 Reading files is the cost, not parsing them: bodies are most of the bytes,
 and list queries throw them away. Listing the folder and checking each file
 is the floor for any approach that notices hand edits, so that is the budget
-to design around.
+to design around. A cold first run is slow for the same reason: it reads
+every body to build an index that only keeps titles.
 
 ## The index
 
@@ -78,10 +87,12 @@ Design choices, and why:
   as a rebuild isn't missed.
 - **Sorted, compact records.** Records are sorted by file name, so matching
   them against the folder listing is a merge, not a hash lookup per file.
-  Unchanged records are decoded in parallel. The index is about 8% of the
+  Unchanged records are decoded in parallel. The index is about 10% of the
   size of the issue files.
-- **Commands about one issue skip it.** `show`, `start`, `note` and similar
-  read only that issue's file, so they stay at a few milliseconds at any size.
+- **Commands about one issue skip it.** `start`, `note`, `show --raw` and
+  similar read only that issue's file, so they stay at a few milliseconds at
+  any size. Plain `show` is the exception for now: it also lists what the
+  issue blocks and its sub-issues, so it loads every issue from the index.
 - **An escape hatch.** `LEDGER_NO_INDEX=1` reads every file instead, for
   debugging and for checking that both paths agree.
 
