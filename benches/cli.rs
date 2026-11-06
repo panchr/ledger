@@ -26,6 +26,8 @@ fn main() {
     let middle = fixture::id(spec.count / 2);
     let fragment = middle[3..].to_string();
     let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("ready, first run", vec!["ready"]),
+        ("ready, no index", vec!["ready"]),
         ("list", vec!["list"]),
         ("list --all", vec!["list", "--all"]),
         ("list --all --json", vec!["list", "--all", "--json"]),
@@ -48,12 +50,18 @@ fn main() {
             continue;
         }
         let toggles = name == "start + reopen";
+        // "first run" deletes the index each time, like a fresh clone; "no index" skips it.
+        let fresh = name.ends_with("first run");
+        let no_index = name.ends_with("no index");
         let mut times = Vec::with_capacity(runs);
         for run in 0..=runs {
+            if fresh {
+                let _ = std::fs::remove_dir_all(project.join(".ledger/.cache"));
+            }
             let started = Instant::now();
-            ledger(&project, &args);
+            ledger(&project, &args, no_index);
             if toggles {
-                ledger(&project, &["reopen", &middle]);
+                ledger(&project, &["reopen", &middle], false);
             }
             if run > 0 {
                 times.push(started.elapsed());
@@ -71,8 +79,12 @@ fn main() {
     println!();
 }
 
-fn ledger(project: &std::path::Path, args: &[&str]) {
-    let status = Command::new(env!("CARGO_BIN_EXE_ledger"))
+fn ledger(project: &std::path::Path, args: &[&str], no_index: bool) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ledger"));
+    if no_index {
+        cmd.env("LEDGER_NO_INDEX", "1");
+    }
+    let status = cmd
         .args(args)
         .current_dir(project)
         .env_remove("LEDGER_DIR")

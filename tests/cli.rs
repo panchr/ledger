@@ -168,3 +168,30 @@ fn a_broken_file_does_not_hide_the_rest() {
         .stdout(predicate::str::contains(&id))
         .stderr(predicate::str::contains("warning: skipping"));
 }
+
+#[test]
+fn index_and_plain_reads_agree() {
+    let p = Project::new();
+    let a = p.create("Indexed", &["--tags", "x"]);
+    let b = p.create("Also indexed", &[]);
+    p.run(&["dep", &a, &b]);
+    for args in [&["list", "--all", "--json"][..], &["ready"], &["blocked"], &["show", &a]] {
+        let with_index = p.run(args);
+        let without = p.cmd().args(args).env("LEDGER_NO_INDEX", "1").output().unwrap();
+        assert_eq!(with_index, String::from_utf8(without.stdout).unwrap(), "ledger {args:?} differs");
+    }
+    assert!(p.dir.path().join(".ledger/.cache/index").exists());
+    assert!(p.dir.path().join(".ledger/.gitignore").exists());
+}
+
+#[test]
+fn edits_show_up_immediately() {
+    let p = Project::new();
+    let id = p.create("Before", &[]);
+    p.run(&["list"]);
+    let path = p.dir.path().join(format!(".ledger/issues/{id}.md"));
+    std::fs::write(&path, p.file(&id).replace("# Before", "# After!")).unwrap();
+    assert!(p.run(&["list"]).contains("After!"));
+    p.run(&["close", &id]);
+    assert!(!p.run(&["list"]).contains(&id));
+}

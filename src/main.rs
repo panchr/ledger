@@ -65,6 +65,14 @@ fn run(command: Command) -> Result<()> {
     }
 }
 
+/// Load every issue for the rest of this (short-lived) process.
+///
+/// Leaked on purpose: freeing 100,000 issues one by one at exit takes ~20 ms,
+/// and the operating system reclaims the memory instantly anyway.
+fn load_all(store: &Store) -> Result<&'static store::Issues> {
+    Ok(Box::leak(Box::new(store.load_all()?)))
+}
+
 fn now() -> String {
     Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
@@ -97,8 +105,8 @@ fn create(args: CreateArgs) -> Result<()> {
     let parent = args.parent.as_deref().map(|p| store.resolve_id(p)).transpose()?;
     let title = args.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Untitled");
     let id = store.new_id();
-    let issue = Issue {
-        meta: Meta {
+    let issue = Issue::new(
+        Meta {
             id: id.clone(),
             status: Status::Open,
             deps: Vec::new(),
@@ -112,10 +120,10 @@ fn create(args: CreateArgs) -> Result<()> {
             tags: args.tags.into_iter().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
             extra: Default::default(),
         },
-        body: issue::new_body(title, args.description.as_deref(), args.design.as_deref(), args.acceptance.as_deref()),
-        path: store.issues_dir().join(format!("{id}.md")),
-        modified: None,
-    };
+        issue::new_body(title, args.description.as_deref(), args.design.as_deref(), args.acceptance.as_deref()),
+        store.issues_dir().join(format!("{id}.md")),
+        None,
+    );
     store.save(&issue)?;
     if args.quiet {
         println!("{id}");
@@ -132,13 +140,13 @@ fn show(query: &str, raw: bool, json: bool) -> Result<()> {
         print!("{}", std::fs::read_to_string(&path)?);
         return Ok(());
     }
-    let all = store.load_all()?;
-    let id = path.file_stem().unwrap_or_default().to_string_lossy();
-    let issue = all.get(&id).with_context(|| format!("{} couldn't be read", path.display()))?;
+    // The full text of this one issue, plus everything else (from the index) for relationships.
+    let issue = store.load_path(&path)?;
     if json {
-        print_json(&render::to_json(issue, true));
+        print_json(&render::to_json(&issue, true));
     } else {
-        render::print_detail(issue, &all);
+        let all = load_all(&store)?;
+        render::print_detail(&issue, all);
     }
     Ok(())
 }
@@ -172,7 +180,7 @@ fn output(issues: &[&Issue], json: bool, note: impl Fn(&Issue) -> Note, noun: &s
 }
 
 fn list(args: ListArgs) -> Result<()> {
-    let all = Store::discover()?.load_all()?;
+    let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> = all
         .list
         .iter()
@@ -193,7 +201,7 @@ fn list(args: ListArgs) -> Result<()> {
 }
 
 fn ready(filter: FilterArgs) -> Result<()> {
-    let all = Store::discover()?.load_all()?;
+    let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> = all
         .list
         .iter()
@@ -211,7 +219,7 @@ fn ready(filter: FilterArgs) -> Result<()> {
 }
 
 fn blocked(filter: FilterArgs) -> Result<()> {
-    let all = Store::discover()?.load_all()?;
+    let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> = all
         .list
         .iter()
@@ -229,7 +237,7 @@ fn blocked(filter: FilterArgs) -> Result<()> {
 }
 
 fn closed(filter: FilterArgs, limit: usize) -> Result<()> {
-    let all = Store::discover()?.load_all()?;
+    let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> =
         all.list.iter().filter(|i| i.status() == Status::Closed && matches(i, &filter)).collect();
     // Most recently touched first; the file's modified time is the best signal we have.
@@ -271,8 +279,8 @@ fn dep_add(query: &str, dep_query: &str) -> Result<()> {
         println!("{} already depends on {}", id_text(issue.id()), id_text(&dep_id));
         return Ok(());
     }
-    let all = store.load_all()?;
-    let cycle = graph::would_cycle(&all, issue.id(), &dep_id);
+    let all = load_all(&store)?;
+    let cycle = graph::would_cycle(all, issue.id(), &dep_id);
     issue.meta.deps.push(dep_id.clone());
     store.save(&issue)?;
     let dep_title = all.get(&dep_id).map(Issue::title).unwrap_or("");
@@ -305,14 +313,14 @@ fn dep_remove(query: &str, dep_query: &str) -> Result<()> {
 fn dep_tree(query: &str, full: bool) -> Result<()> {
     let store = Store::discover()?;
     let id = store.resolve_id(query)?;
-    let all = store.load_all()?;
-    print!("{}", graph::dep_tree(&all, &id, full));
+    let all = load_all(&store)?;
+    print!("{}", graph::dep_tree(all, &id, full));
     Ok(())
 }
 
 fn dep_cycle() -> Result<()> {
-    let all = Store::discover()?.load_all()?;
-    let cycles = graph::find_cycles(&all);
+    let all = load_all(&Store::discover()?)?;
+    let cycles = graph::find_cycles(all);
     if cycles.is_empty() {
         println!("No dependency loops. {}", dim("Every open issue can eventually become ready."));
         return Ok(());
@@ -325,7 +333,7 @@ fn dep_cycle() -> Result<()> {
         chain.push(cycle[0].clone());
         println!("{} {}", yellow(&format!("Loop {}:", n + 1)), chain.join(" → "));
         for id in cycle {
-            println!("  {}", render::reference(id, &all));
+            println!("  {}", render::reference(id, all));
         }
     }
     let plural = if cycles.len() == 1 { "" } else { "s" };
