@@ -43,3 +43,8 @@ whatever the person had written in it.
 
 The title says what the change does, in the same style as a commit subject.
 The description explains why, and is never just a summary of the diff.
+
+Always squash merge, so each pull request lands on `main` as one commit
+whose message is the PR's title and description. Merge commits usually carry
+an unhelpful "Merge branch ..." subject, so never create one: to bring `main`
+into a branch, rebase onto it instead.
