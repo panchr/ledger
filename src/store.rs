@@ -203,8 +203,17 @@ fn stem(path: &Path) -> String {
 }
 
 fn load_file(path: &Path) -> Result<Issue> {
-    let text = fs::read_to_string(path).with_context(|| format!("couldn't read {}", path.display()))?;
-    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+    use std::io::Read;
+    // One open, one fstat, one read: the metadata comes from the open handle
+    // and also sizes the buffer, so there's no second lookup by path.
+    let read = || -> std::io::Result<(String, Option<std::time::SystemTime>)> {
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let mut text = String::with_capacity(meta.len() as usize + 1);
+        file.read_to_string(&mut text)?;
+        Ok((text, meta.modified().ok()))
+    };
+    let (text, modified) = read().with_context(|| format!("couldn't read {}", path.display()))?;
     Issue::parse(&text, path.to_path_buf(), modified)
 }
 

@@ -22,6 +22,11 @@ These come from the project owner and apply to every change.
 | `src/store.rs` | Finding `.ledger/`, resolving partial IDs, parallel loading, atomic saves. |
 | `src/render.rs` | Colors, row and detail views, relative times, JSON shapes. |
 | `src/graph.rs` | Dependency trees and cycle detection. |
+| `src/frontmatter.rs` | Fast frontmatter parser; falls back to full YAML for anything unusual. |
+| `src/fixture.rs` | Deterministic generator of realistic fake projects, for benchmarks. |
+| `src/lib.rs` | Exposes the modules above; `main.rs` is a thin CLI on top. |
+| `benches/` | `cli` (end-to-end command timings) and `library` (criterion micro-benchmarks). |
+| `examples/generate.rs` | Writes a big fake project to a folder. |
 | `tests/cli.rs` | End-to-end tests that run the real binary in a temp project. |
 
 ## Conventions
@@ -39,6 +44,13 @@ These come from the project owner and apply to every change.
   leaves a half-applied change.
 - Status values on disk are `open`, `in_progress`, `closed` (`done` is read as
   closed for tk compatibility). Priority is `0` (urgent) to `4` (lowest).
+
+## Performance work
+
+Measure before and after with the benchmarks (they use 100,000 issues by
+default; see the README). The fast frontmatter parser must always agree with
+the full YAML parser: `src/frontmatter.rs` has differential tests, so extend
+them when you touch it.
 
 ## Before you commit
 

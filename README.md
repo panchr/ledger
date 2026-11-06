@@ -133,8 +133,46 @@ mkdir -p .ledger && git mv .tickets .ledger/issues
 
 ## Performance
 
-ledger reads every issue file in parallel, and commands that touch one issue
-only read that one file, unless they need the rest to show relationships.
+ledger is built to stay quick on big projects. Every issue file is read in
+parallel, the frontmatter has its own fast parser (with the full YAML parser
+as a fallback for anything unusual), and list output is written in one go.
+
+Measured on a 4-core cloud VM with 100,000 generated issues (162 MB, from
+one-line tasks to 118 KB pasted logs), warm file cache, median of 15 runs:
+
+| Command | Time |
+| --- | --- |
+| `ledger show --raw <ID>` | 3 ms |
+| `ledger start <ID>` | 3 ms |
+| `ledger ready` | 290 ms |
+| `ledger blocked` | 295 ms |
+| `ledger list --all` (all 100k rows) | 360 ms |
+| `ledger dep cycle` | 300 ms |
+
+Commands that need one issue read one file. Commands that need the whole
+picture spend most of their time opening 100,000 files; on that VM, simply
+`cat`-ing every file takes over a second.
+
+### Running the benchmarks
+
+```sh
+cargo bench --bench cli        # each command, end to end, as a person would feel it
+cargo bench --bench library    # parsing, loading, and graph code (criterion)
+
+LEDGER_BENCH_ISSUES=10000 cargo bench --bench cli   # a smaller project
+cargo bench --bench cli -- ready                    # just one command
+```
+
+The first run generates the project once into `target/tmp/` (about 10
+seconds). To poke at a big project by hand:
+
+```sh
+cargo run --release --example generate -- /tmp/big --count 100000
+cd /tmp/big && ledger ready
+```
+
+The generator is deterministic: the same `--count` and `--seed` always produce
+the same files, so numbers are comparable across commits.
 
 ## Design
 
