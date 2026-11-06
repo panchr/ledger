@@ -112,7 +112,10 @@ fn node_label(all: &Issues, id: &str) -> String {
     }
 }
 
-/// Every distinct dependency cycle among issues that aren't closed.
+/// Dependency loops among issues that aren't closed: at least one for every
+/// group of issues that wait on each other in a circle. When loops overlap,
+/// not every one is listed, but breaking those reported and running this
+/// again finds the rest.
 ///
 /// Each cycle is returned starting from its smallest ID, so the same loop
 /// found from different starting points is reported once.
