@@ -53,6 +53,58 @@ fn walk(
     }
 }
 
+/// The same tree as [`dep_tree`], for `--json`. Each node has the issue's
+/// `id`, `title` and `status` (or `missing: true`) and its `deps`. A node that
+/// isn't expanded says why in `repeat`: `"cycle"` or `"shown_above"`.
+pub fn dep_tree_json(all: &Issues, root: &str, full: bool) -> serde_json::Value {
+    let mut seen = HashSet::from([root.to_string()]);
+    let mut path = vec![root.to_string()];
+    walk_json(all, root, full, &mut seen, &mut path)
+}
+
+fn walk_json(
+    all: &Issues,
+    id: &str,
+    full: bool,
+    seen: &mut HashSet<String>,
+    path: &mut Vec<String>,
+) -> serde_json::Value {
+    let mut node = node_json(all, id);
+    let Some(issue) = all.get(id) else { return node };
+    let mut deps: Vec<&String> = issue.meta.deps.iter().collect();
+    deps.sort();
+    deps.dedup();
+    let mut children = Vec::with_capacity(deps.len());
+    for dep in deps {
+        let repeat = if path.iter().any(|p| p == dep) {
+            Some("cycle")
+        } else if !full && seen.contains(dep.as_str()) {
+            Some("shown_above")
+        } else {
+            None
+        };
+        if let Some(why) = repeat {
+            let mut child = node_json(all, dep);
+            child["repeat"] = why.into();
+            children.push(child);
+            continue;
+        }
+        seen.insert(dep.to_string());
+        path.push(dep.to_string());
+        children.push(walk_json(all, dep, full, seen, path));
+        path.pop();
+    }
+    node["deps"] = children.into();
+    node
+}
+
+fn node_json(all: &Issues, id: &str) -> serde_json::Value {
+    match all.get(id) {
+        Some(i) => serde_json::json!({ "id": id, "title": i.title(), "status": i.status().as_str() }),
+        None => serde_json::json!({ "id": id, "missing": true }),
+    }
+}
+
 fn node_label(all: &Issues, id: &str) -> String {
     match all.get(id) {
         Some(i) => format!("{}  {}  {}", id_text(id), status_text(i.status()), i.title()),
