@@ -1,12 +1,142 @@
 # ledger
 
-**An open-source issue tracker that lives in your repository.**
+**An issue tracker that lives in your repository.**
 
-ledger keeps issues as plain files in git: no server, no database, no
-account. People read and review them like any other file, and coding agents
-query, claim and update them as part of their work.
+ledger keeps your issues as plain Markdown files next to your code. There's no
+server, no database, and no account. You read issues in your editor, review
+changes to them in pull requests, and they travel with every clone.
 
-This repository is at the design stage. Start here:
+Today it's a command-line tool. The [goals](docs/goals.md) and
+[plan](docs/plan.md) describe where it's headed.
+
+```console
+$ ledger create "Fix crash when saving" --type bug --priority 0 --tags core
+Created led-33pw  Fix crash when saving
+
+$ ledger ready
+led-33pw  ◐ In progress  P0 Urgent  Fix crash when saving  #core
+led-isxl  ○ Open         P2 Medium  Write the README       #docs
+
+2 issues ready
+```
+
+## Install
+
+From source, with a recent [Rust toolchain](https://rustup.rs):
+
+```sh
+cargo install --git https://github.com/panchr/ledger
+```
+
+## A five-minute tour
+
+```sh
+ledger init                                  # start tracking issues here
+ledger create "Ship v1" --type epic          # prints the new ID, e.g. led-ge9d
+ledger create "Write the README" --parent ge9d
+ledger dep ge9d isxl                         # ge9d waits on isxl
+ledger ready                                 # what can I pick up right now?
+ledger start isxl                            # mark it in progress
+ledger note isxl "Drafted the install section"
+ledger close isxl                            # ge9d is now ready
+ledger show ge9d                             # the full picture of one issue
+```
+
+You never need to type a whole ID. Any unique fragment works, so `ledger show
+ge9` finds `led-ge9d`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `init` | Start tracking issues in this project. |
+| `create [TITLE]` | Create an issue. See `ledger create --help` for type, priority, tags, and more. |
+| `show <ID>` | Everything about one issue: details, description, what blocks it, what it blocks. |
+| `list` (`ls`) | Open and in-progress issues. Add `--all` for closed ones, or `--status`. |
+| `ready` | Issues you can work on now: not closed, and nothing they depend on is open. |
+| `blocked` | Issues waiting on something, and what they're waiting on. |
+| `closed` | Recently closed issues, newest first. |
+| `start`, `close`, `reopen` | Change status. Each takes one or more IDs. |
+| `status <ID> <STATUS>` | Set status directly: `open`, `in_progress`, or `closed`. |
+| `dep <ID> <OTHER>` | Say that `ID` can't be done until `OTHER` is closed. |
+| `undep <ID> <OTHER>` | Remove that dependency. |
+| `dep tree <ID>` | Draw everything an issue depends on. |
+| `dep cycle` | Find dependency loops (exits with an error if there are any). |
+| `link <ID> <ID>...` | Mark issues as related. Links always go both ways. |
+| `unlink <ID> <ID>` | Remove a link. |
+| `note <ID> [TEXT]` | Add a timestamped note. Leave out the text to read from stdin. |
+| `edit <ID>` | Open the issue file in `$VISUAL` or `$EDITOR`. |
+
+Filters work on `list`, `ready`, `blocked`, and `closed`: `--assignee`, `--tag`
+(`-T`), and `--type`.
+
+### Scripts and agents
+
+- `--json` on `show`, `list`, `ready`, `blocked`, and `closed` prints
+  structured output.
+- `ledger create --quiet` prints only the new ID:
+  `id=$(ledger create "Title" -q)`.
+- Colors and summary lines only appear in a terminal. Piped output is plain,
+  one issue per line. Set `NO_COLOR=1` to turn color off everywhere.
+
+To let an AI coding agent use ledger, add a line like this to your
+`CLAUDE.md` or `AGENTS.md`:
+
+```
+Track work with the `ledger` CLI. Run `ledger --help` to see how.
+```
+
+## How issues are stored
+
+Each issue is one file in `.ledger/issues/`, named after its ID:
+
+```markdown
+---
+id: led-33pw
+status: in_progress
+deps: [led-pm2q]
+links: [led-ge9d]
+created: 2026-11-06T06:40:02Z
+type: bug
+priority: 0
+assignee: Rushy
+tags: [core, ui]
+---
+# Fix crash when saving
+
+Saving a file with no name crashes the app.
+
+## Notes
+
+**2026-11-06T07:12:45Z**
+
+Reproduced on macOS.
+```
+
+- **Priority** goes from `0` (urgent) to `4` (lowest). The default is `2`.
+- **Type** is one of `bug`, `feature`, `task` (the default), `epic`, or `chore`.
+- The **title** is the first `# Heading` in the body.
+- You can edit these files by hand. ledger keeps any frontmatter keys it
+  doesn't recognize, and a file it can't read is skipped with a warning rather
+  than breaking every command.
+- ledger looks for `.ledger/` in the current folder and its parents. Set
+  `LEDGER_DIR` to point somewhere else.
+
+### Coming from `tk`
+
+ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket) and,
+for now, uses the same file format, so moving over is one command:
+
+```sh
+mkdir -p .ledger && git mv .tickets .ledger/issues
+```
+
+## Performance
+
+ledger reads every issue file in parallel, and commands that touch one issue
+only read that one file, unless they need the rest to show relationships.
+
+## Design
 
 | Document | What's in it |
 | --- | --- |
@@ -16,6 +146,17 @@ This repository is at the design stage. Start here:
 | [Queries and performance](docs/design/performance.md) | The workflows agents run, and how the design keeps them fast. |
 | [Bulk import](docs/design/bulk-import.md) | Creating a whole plan of issues from one YAML file. |
 
+## Contributing
+
+```sh
+cargo test                                  # unit and end-to-end tests
+cargo clippy --all-targets -- -D warnings   # lints
+cargo fmt                                   # formatting
+```
+
+See [CLAUDE.md](CLAUDE.md) for how the code is organized and the principles
+behind it.
+
 ## License
 
-MIT
+[MIT](LICENSE)

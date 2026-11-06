@@ -1,0 +1,12 @@
+# Build output
+/target
+
+# Editor and OS clutter
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Temp files ledger writes while saving (they're renamed into place)
+.ledger/**/.*.tmp-*
