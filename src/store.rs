@@ -212,7 +212,8 @@ pub(crate) struct Listing {
     bytes: Vec<u8>,
     /// Where each name starts in `bytes`.
     starts: Vec<usize>,
-    /// The open folder, for checking files relative to it.
+    /// The open folder, for checking files relative to it (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) folder: Option<fs::File>,
 }
 
