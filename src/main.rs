@@ -1,6 +1,6 @@
 //! ledger: a fast, human-friendly issue tracker that lives in your repository.
 
-use ledger::{cli, graph, issue, render, store};
+use ledger::{cli, graph, issue, render, store, trace};
 
 // mimalloc is noticeably faster than the system allocator when a command
 // allocates for 100,000 issues across many threads.
@@ -20,8 +20,11 @@ use render::{Note, dim, id_text, print_json, print_rows, print_summary, red, sta
 use store::Store;
 
 fn main() -> ExitCode {
+    trace::start();
     let cli = Cli::parse();
-    match run(cli.command) {
+    let result = run(cli.command);
+    trace::mark(|| "done".into());
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // The first line is the error; later lines (hints) are dimmed.
@@ -71,7 +74,9 @@ fn run(command: Command) -> Result<()> {
 /// Leaked on purpose: freeing 100,000 issues one by one at exit takes ~20 ms,
 /// and the operating system reclaims the memory instantly anyway.
 fn load_all(store: &Store) -> Result<&'static store::Issues> {
-    Ok(Box::leak(Box::new(store.load_all()?)))
+    let all = Box::leak(Box::new(store.load_all()?));
+    trace::mark(|| format!("loaded {} issues", all.list.len()));
+    Ok(all)
 }
 
 fn now() -> String {

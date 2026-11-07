@@ -25,6 +25,7 @@ use rayon::prelude::*;
 
 use crate::issue::{Issue, Kind, Meta, Status};
 use crate::store::{Issues, Store, load_file};
+use crate::trace;
 
 /// Set this to any value but `0` to skip the index and read every file.
 pub const ENV_DISABLE: &str = "LEDGER_NO_INDEX";
@@ -69,9 +70,21 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     let index_path = index_path(store);
 
     // Read the old index while the folder is being scanned.
-    let (bytes, scanned) = rayon::join(|| fs::read(&index_path).ok(), || scan(&dir));
+    let (bytes, scanned) = rayon::join(
+        || {
+            let bytes = fs::read(&index_path).ok();
+            trace::mark(|| format!("read the index ({} bytes)", bytes.as_ref().map_or(0, Vec::len)));
+            bytes
+        },
+        || {
+            let scanned = scan(&dir);
+            trace::mark(|| format!("scanned the issues folder ({} files)", scanned.as_ref().map_or(0, Vec::len)));
+            scanned
+        },
+    );
     let scanned = scanned?;
     let old = bytes.as_deref().and_then(records).unwrap_or_default();
+    trace::mark(|| format!("split the index into {} records", old.len()));
     let had_index = bytes.is_some() && !old.is_empty();
 
     // Both lists are sorted by file name, so one pass pairs them up.
@@ -106,6 +119,7 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
                 .collect::<Vec<_>>()
         },
     );
+    trace::mark(|| format!("decoded {} records, re-read {} files", keep.len(), changed.len()));
     let Some(mut entries) = decoded else {
         // The index was damaged in a way the quick pass didn't catch. Start over.
         let _ = fs::remove_file(&index_path);
@@ -122,6 +136,7 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
         entries.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
         // A failed write (say, a read-only checkout) only costs speed next time.
         stats.rewrote_index = write_index(store, &index_path, &entries).is_ok();
+        trace::mark(|| "rewrote the index".into());
     }
 
     let issues = entries.into_iter().map(|(_, _, issue)| issue).collect();

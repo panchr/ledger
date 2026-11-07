@@ -10,3 +10,4 @@ pub mod index;
 pub mod issue;
 pub mod render;
 pub mod store;
+pub mod trace;
