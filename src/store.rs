@@ -370,7 +370,12 @@ impl Issues {
     }
 
     pub fn get(&self, id: &str) -> Option<&Issue> {
-        self.index.find(hash(id), |&p| self.list[p].id() == id).map(|&p| &self.list[p])
+        self.position(id).map(|p| &self.list[p])
+    }
+
+    /// Where the issue with this ID is in `list`.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.index.find(hash(id), |&p| self.list[p].id() == id).copied()
     }
 
     /// Does `issue` wait on anything that isn't closed yet? Like `open_deps`,
