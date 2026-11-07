@@ -178,8 +178,8 @@ ledger is built to stay quick on big projects:
   size and modified time and re-reads only the ones that changed, so hand
   edits and `git pull` always show up. The index is ignored by git and safe to
   delete. The first command in a fresh clone builds it.
-- **Parallel everything.** Checking, reading and decoding all run on every
-  core.
+- **Parallel everything.** Checking, reading, decoding, filtering, sorting
+  and formatting all run on every core.
 - **A fast frontmatter parser**, with the full YAML parser as a fallback for
   anything unusual.
 
@@ -190,11 +190,13 @@ at least 10 runs:
 | Command | Time |
 | --- | --- |
 | `ledger show --raw <ID>` | 2 ms |
-| `ledger start <ID>` | 4 ms |
-| `ledger ready` | 130 ms |
-| `ledger list --all` (all 100k rows) | 155 ms |
-| `ledger ready`, first run in a fresh clone (builds the index) | 315 ms |
-| The same first run, with nothing in the file cache | about 2 s |
+| `ledger start <ID>` | 3 ms |
+| `ledger show <ID>` (with what it blocks and its sub-issues) | 67 ms |
+| `ledger ready` | 71 ms |
+| `ledger ready`, just after a save | 85 ms |
+| `ledger list --all` (all 100k rows) | 97 ms |
+| `ledger ready`, first run in a fresh clone (builds the index) | 250 ms |
+| The same first run, with nothing in the file cache | about 1 s |
 
 Set `LEDGER_NO_INDEX=1` to skip the index and read every file, and
 `LEDGER_TRACE=1` to see how long each step of a command takes.

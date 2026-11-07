@@ -47,24 +47,23 @@ worse needs a reason.
 
 | Scenario | Target | Prototype today |
 | --- | --- | --- |
-| One-issue commands (`show`, `start`, `note`, `create`) at any size | under 10 ms | 2 to 6 ms, except `show` at about 150 ms (see below) |
-| Queries (`list`, `ready`, `blocked`) at 100k issues, warm | under 100 ms | 110 to 155 ms |
-| First query in a fresh clone of 100k issues, including any index build | under 1.5 s | about 0.3 s right after a clone; about 2 s if the file cache is cold |
-| Queries at 10k issues | under 30 ms | 13 to 19 ms |
+| One-issue commands (`start`, `note`, `create`, `show --raw`) at any size | under 10 ms | 2 to 6 ms |
+| Queries (`list`, `ready`, `blocked`, `show`) at 100k issues, warm | under 100 ms | 65 to 100 ms, except `list --all --json` at about 135 ms |
+| First query in a fresh clone of 100k issues, including any index build | under 1.5 s | about 0.3 s right after a clone; about 1 s if the file cache is cold |
+| Queries at 10k issues | under 30 ms | 12 to 13 ms |
 | Full-text search over 100k issue bodies | under 1 s | no search command yet |
-| Index size on disk | under 20% of the issue files | 10% |
+| Index size on disk | under 20% of the issue files | 10%, plus under 1% for cached file names |
 
 All numbers are for a 4-core cloud VM, measured on a generated 100k-issue
 project (162 MB, from one-line tasks to 118 KB pasted logs).
 
 Where the prototype misses a target:
 
-- `show` lists what an issue blocks and its sub-issues, which means looking
-  at every issue, so today it costs as much as a query.
-- Warm queries spend most of their time checking every file against the
-  index and decoding it.
-- With a cold file cache, the first run reads all 162 MB of issue files to
-  build the index, though it needs only each file's frontmatter and title.
+- `list --all --json` writes all 100,000 issues as JSON, and spends about
+  half its time encoding them.
+- A partial ID right after a save lists the whole folder (about 20 ms), since
+  a save moves the folder's modified time and the names cache can't tell a
+  save from an added file. Full IDs, which agents use, never need it.
 
 ## Workloads and measurement
 

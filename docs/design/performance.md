@@ -35,24 +35,26 @@ Measured on a 4-core cloud VM, using a generated project of 100,000 issues
 | Approach | Time |
 | --- | --- |
 | Read and parse every file, cold file cache | about 2.2 s |
-| Read and parse every file, warm file cache | about 265 ms |
+| Read and parse every file, warm file cache | about 215 ms |
 | Just read every file (`cat`), warm file cache | about 1.07 s |
 | List the folder and check every file's size and mtime, one thread (`find`) | about 210 ms |
-| Load from the index, nothing changed | about 130 ms |
+| The same, in ledger: list, then check each file on every core | about 50 ms |
+| Load from the index, nothing changed | about 70 ms |
+| Load from the index, just after a save | about 85 ms |
 | Load from the index, nothing changed, cold file cache | about 280 ms |
 | First query in a fresh clone (builds the index) | about 0.3 s |
-| The same, with a cold file cache | about 2 s |
+| The same, with a cold file cache | about 1 s |
 
 Each number is the median of at least 10 runs of `ledger ready`, except the
 `cat` and `find` rows, and the cold rows, which are three runs each with the
 file cache dropped first. `cat` is slower than ledger because it reads on
-one thread.
+one thread. `LEDGER_TRACE=1` shows the same steps for any command.
 
 Reading files is the cost, not parsing them: bodies are most of the bytes,
 and list queries throw them away. Listing the folder and checking each file
 is the floor for any approach that notices hand edits, so that is the budget
-to design around. A cold first run is slow for the same reason: it reads
-every body to build an index that only keeps titles.
+to design around. Decoding the index happens at the same time as that check,
+so a query with nothing changed costs little more than the check itself.
 
 ## The index
 
@@ -85,16 +87,38 @@ Design choices, and why:
 - **Safe with fast edits.** A file changed within two seconds of the index
   being written is always re-read, so an edit that lands in the same instant
   as a rebuild isn't missed.
-- **Sorted, compact records.** Records are sorted by file name, so matching
-  them against the folder listing is a merge, not a hash lookup per file.
-  Unchanged records are decoded in parallel. The index is about 10% of the
-  size of the issue files.
+- **Records in listing order.** Records are stored in the order the folder
+  lists its files, so each record lines up with its file by position. A
+  lookup table is built only when files were added or removed.
+- **Decoded while the folder is checked.** Checking files leaves most cores
+  waiting on the kernel, so the old index is decoded, in parallel, at the
+  same time. Almost every record is still current, so the work is rarely
+  wasted.
+- **Cheap checks on Linux.** The folder is read with `getdents64` into one
+  large buffer, and each file is checked with `fstatat` relative to the open
+  folder, so no path is built per file.
+- **Cheap updates.** When a save changed one file, only that record is
+  encoded again. Every other record is copied as raw bytes, and the file is
+  written while the answer is built. A file saved in the last two seconds is
+  re-read until it settles, without rewriting the index each time.
+- **Heads only on a rebuild.** Building the index reads just the frontmatter
+  and title of each file (usually the first 4 KB), with 64 reads in flight,
+  because a cold disk serves many reads at once far faster than a few in a
+  row. The index is about 10% of the size of the issue files.
 - **Commands about one issue skip it.** `start`, `note`, `show --raw` and
   similar read only that issue's file, so they stay at a few milliseconds at
-  any size. Plain `show` is the exception for now: it also lists what the
-  issue blocks and its sub-issues, so it loads every issue from the index.
+  any size. Plain `show` also lists what the issue blocks and its
+  sub-issues, so it is a query, and loads every issue from the index.
+- **A names cache for partial IDs.** Finding which file `12kv` means needs
+  every file name. They're cached in `.ledger/.cache/names` with the
+  folder's modified time, which moves whenever a file is added, removed or
+  renamed, so the cache is used only while it is exactly right. A full ID
+  never needs it.
 - **An escape hatch.** `LEDGER_NO_INDEX=1` reads every file instead, for
   debugging and for checking that both paths agree.
+
+The rest of a query runs on every core too: filtering, sorting, formatting
+rows and encoding `--json` output.
 
 ## Data model changes for fast filters
 
