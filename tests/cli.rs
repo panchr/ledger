@@ -165,6 +165,21 @@ fn dep_tree_and_cycles_as_json() {
 }
 
 #[test]
+fn list_json_is_one_pretty_array() {
+    let p = Project::new();
+    p.run(&["init"]);
+    assert_eq!(p.run(&["list", "--json"]), "[]\n");
+    let ids: Vec<String> = (0..3).map(|n| p.create(&format!("Issue {n}"), &[])).collect();
+    let out = p.run(&["list", "--json"]);
+    let v: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.len(), 3);
+    assert!(ids.iter().all(|id| v.iter().any(|i| i["id"] == id.as_str())));
+    // Same layout as serde_json's own pretty printer.
+    assert!(out.starts_with("[\n  {\n    \"id\": ") && out.ends_with("\n  }\n]\n"));
+    assert_eq!(out.matches("\n  },\n  {\n").count(), 2);
+}
+
+#[test]
 fn show_json_includes_body() {
     let p = Project::new();
     let id = p.create("Jsonable", &["-d", "Body text"]);

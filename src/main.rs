@@ -181,8 +181,8 @@ fn sort_for_work(issues: &mut [&Issue]) {
 
 fn output(issues: &[&Issue], json: bool, note: impl Fn(&Issue) -> Note + Sync, noun: &str, empty: &str) {
     if json {
-        let items: Vec<_> = issues.iter().map(|i| render::to_json(i, false)).collect();
-        print_json(&items);
+        let items: Vec<_> = issues.par_iter().map(|i| render::to_json(i, false)).collect();
+        render::print_json_list(&items);
     } else {
         print_rows(issues, note);
         print_summary(issues.len(), noun, empty);
