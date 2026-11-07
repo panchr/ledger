@@ -1,6 +1,6 @@
 //! ledger: a fast, human-friendly issue tracker that lives in your repository.
 
-use ledger::{cli, graph, issue, render, store};
+use ledger::{cli, graph, issue, render, store, trace};
 
 // mimalloc is noticeably faster than the system allocator when a command
 // allocates for 100,000 issues across many threads.
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use jiff::Timestamp;
+use rayon::prelude::*;
 
 use cli::{Cli, Command, CreateArgs, DepAction, FilterArgs, ListArgs};
 use issue::{Issue, Meta, Status};
@@ -20,8 +21,11 @@ use render::{Note, dim, id_text, print_json, print_rows, print_summary, red, sta
 use store::Store;
 
 fn main() -> ExitCode {
+    trace::start();
     let cli = Cli::parse();
-    match run(cli.command) {
+    let result = run(cli.command);
+    trace::mark(|| "done".into());
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             // The first line is the error; later lines (hints) are dimmed.
@@ -71,7 +75,9 @@ fn run(command: Command) -> Result<()> {
 /// Leaked on purpose: freeing 100,000 issues one by one at exit takes ~20 ms,
 /// and the operating system reclaims the memory instantly anyway.
 fn load_all(store: &Store) -> Result<&'static store::Issues> {
-    Ok(Box::leak(Box::new(store.load_all()?)))
+    let all = Box::leak(Box::new(store.load_all()?));
+    trace::mark(|| format!("loaded {} issues", all.list.len()));
+    Ok(all)
 }
 
 fn now() -> String {
@@ -159,8 +165,10 @@ fn matches(issue: &Issue, f: &FilterArgs) -> bool {
 }
 
 /// In progress first, then by priority, then oldest first.
+///
+/// IDs are unique, so the order is total and an unstable sort is safe.
 fn sort_for_work(issues: &mut [&Issue]) {
-    issues.sort_by(|a, b| {
+    issues.par_sort_unstable_by(|a, b| {
         (a.status(), a.meta.priority, &a.meta.created, a.id()).cmp(&(
             b.status(),
             b.meta.priority,
@@ -168,12 +176,13 @@ fn sort_for_work(issues: &mut [&Issue]) {
             b.id(),
         ))
     });
+    trace::mark(|| "sorted".into());
 }
 
-fn output(issues: &[&Issue], json: bool, note: impl Fn(&Issue) -> Note, noun: &str, empty: &str) {
+fn output(issues: &[&Issue], json: bool, note: impl Fn(&Issue) -> Note + Sync, noun: &str, empty: &str) {
     if json {
-        let items: Vec<_> = issues.iter().map(|i| render::to_json(i, false)).collect();
-        print_json(&items);
+        let items: Vec<_> = issues.par_iter().map(|i| render::to_json(i, false)).collect();
+        render::print_json_list(&items);
     } else {
         print_rows(issues, note);
         print_summary(issues.len(), noun, empty);
@@ -184,7 +193,7 @@ fn list(args: ListArgs) -> Result<()> {
     let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> = all
         .list
-        .iter()
+        .par_iter()
         .filter(|i| match args.status {
             Some(s) => i.status() == s,
             None => args.all || i.status().is_active(),
@@ -205,9 +214,10 @@ fn ready(filter: FilterArgs) -> Result<()> {
     let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> = all
         .list
-        .iter()
-        .filter(|i| i.status().is_active() && matches(i, &filter) && all.open_deps(i).is_empty())
+        .par_iter()
+        .filter(|i| i.status().is_active() && matches(i, &filter) && !all.has_open_deps(i))
         .collect();
+    trace::mark(|| format!("found {} ready issues", issues.len()));
     sort_for_work(&mut issues);
     output(
         &issues,
@@ -221,11 +231,8 @@ fn ready(filter: FilterArgs) -> Result<()> {
 
 fn blocked(filter: FilterArgs) -> Result<()> {
     let all = load_all(&Store::discover()?)?;
-    let mut issues: Vec<&Issue> = all
-        .list
-        .iter()
-        .filter(|i| i.status().is_active() && matches(i, &filter) && !all.open_deps(i).is_empty())
-        .collect();
+    let mut issues: Vec<&Issue> =
+        all.list.par_iter().filter(|i| i.status().is_active() && matches(i, &filter) && all.has_open_deps(i)).collect();
     sort_for_work(&mut issues);
     output(
         &issues,
@@ -240,9 +247,9 @@ fn blocked(filter: FilterArgs) -> Result<()> {
 fn closed(filter: FilterArgs, limit: usize) -> Result<()> {
     let all = load_all(&Store::discover()?)?;
     let mut issues: Vec<&Issue> =
-        all.list.iter().filter(|i| i.status() == Status::Closed && matches(i, &filter)).collect();
+        all.list.par_iter().filter(|i| i.status() == Status::Closed && matches(i, &filter)).collect();
     // Most recently touched first; the file's modified time is the best signal we have.
-    issues.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id().cmp(b.id())));
+    issues.par_sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id().cmp(b.id())));
     issues.truncate(limit);
     output(&issues, filter.json, |_| Note::None, "closed issue{s}", "Nothing has been closed yet.");
     Ok(())

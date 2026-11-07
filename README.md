@@ -196,7 +196,8 @@ at least 10 runs:
 | `ledger ready`, first run in a fresh clone (builds the index) | 315 ms |
 | The same first run, with nothing in the file cache | about 2 s |
 
-Set `LEDGER_NO_INDEX=1` to skip the index and read every file.
+Set `LEDGER_NO_INDEX=1` to skip the index and read every file, and
+`LEDGER_TRACE=1` to see how long each step of a command takes.
 
 ### Running the benchmarks
 

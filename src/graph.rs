@@ -1,6 +1,6 @@
 //! Dependency graph helpers: trees and cycle detection.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::render::{dim, id_text, red, status_text};
 use crate::store::Issues;
@@ -120,57 +120,60 @@ fn node_label(all: &Issues, id: &str) -> String {
 /// Each cycle is returned starting from its smallest ID, so the same loop
 /// found from different starting points is reported once.
 pub fn find_cycles(all: &Issues) -> Vec<Vec<String>> {
-    let active: HashMap<&str, Vec<&str>> = all
+    use rayon::prelude::*;
+    let active = |p: usize| all.list[p].status().is_active();
+    // Each active issue's dependencies, as positions in `all.list`. Positions
+    // make the walk a matter of indexing arrays instead of hashing IDs.
+    let deps: Vec<Vec<usize>> = all
         .list
-        .iter()
-        .filter(|i| i.status().is_active())
-        .map(|i| (i.id(), i.meta.deps.iter().map(String::as_str).collect()))
+        .par_iter()
+        .map(|issue| {
+            if !issue.status().is_active() {
+                return Vec::new();
+            }
+            issue.meta.deps.iter().filter_map(|d| all.position(d)).filter(|&p| active(p)).collect()
+        })
         .collect();
 
-    #[derive(Clone, Copy, PartialEq)]
-    enum Mark {
-        Visiting,
-        Done,
-    }
-    let mut marks: HashMap<&str, Mark> = HashMap::new();
+    const NEW: u8 = 0;
+    const VISITING: u8 = 1;
+    const DONE: u8 = 2;
+    let mut marks = vec![NEW; all.list.len()];
     let mut found: Vec<Vec<String>> = Vec::new();
     let mut seen_keys: HashSet<Vec<String>> = HashSet::new();
 
-    let mut starts: Vec<&str> = active.keys().copied().collect();
-    starts.sort();
+    let mut starts: Vec<usize> = (0..all.list.len()).filter(|&p| active(p)).collect();
+    starts.sort_unstable_by_key(|&p| all.list[p].id());
     for start in starts {
-        if marks.contains_key(start) {
+        if marks[start] != NEW {
             continue;
         }
         // Iterative DFS: (node, index of next dep to visit).
-        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
-        marks.insert(start, Mark::Visiting);
+        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+        marks[start] = VISITING;
         while let Some(top) = stack.last_mut() {
             let (node, next) = *top;
-            let deps = &active[node];
-            if next >= deps.len() {
-                marks.insert(node, Mark::Done);
+            if next >= deps[node].len() {
+                marks[node] = DONE;
                 stack.pop();
                 continue;
             }
             top.1 += 1;
-            let dep = deps[next];
-            if !active.contains_key(dep) {
-                continue;
-            }
-            match marks.get(dep) {
-                Some(Mark::Done) => {}
-                Some(Mark::Visiting) => {
-                    let pos = stack.iter().position(|(n, _)| *n == dep).unwrap_or(0);
-                    let mut cycle: Vec<String> = stack[pos..].iter().map(|(n, _)| n.to_string()).collect();
+            let dep = deps[node][next];
+            match marks[dep] {
+                DONE => {}
+                VISITING => {
+                    let pos = stack.iter().position(|&(n, _)| n == dep).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        stack[pos..].iter().map(|&(n, _)| all.list[n].id().to_string()).collect();
                     let min = cycle.iter().enumerate().min_by_key(|(_, id)| id.as_str()).map(|(i, _)| i).unwrap_or(0);
                     cycle.rotate_left(min);
                     if seen_keys.insert(cycle.clone()) {
                         found.push(cycle);
                     }
                 }
-                None => {
-                    marks.insert(dep, Mark::Visiting);
+                _ => {
+                    marks[dep] = VISITING;
                     stack.push((dep, 0));
                 }
             }

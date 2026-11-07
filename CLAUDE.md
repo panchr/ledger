@@ -25,6 +25,7 @@ These come from the project owner and apply to every change.
 | `src/index.rs` | The derived index in `.ledger/.cache/index`: freshness checks, encoding, rebuilds. |
 | `src/frontmatter.rs` | Fast frontmatter parser; falls back to full YAML for anything unusual. |
 | `src/fixture.rs` | Deterministic generator of realistic fake projects, for benchmarks. |
+| `src/trace.rs` | `LEDGER_TRACE=1` phase timings, for finding where a command spends its time. |
 | `src/lib.rs` | Exposes the modules above; `main.rs` is a thin CLI on top. |
 | `benches/` | `cli` (end-to-end command timings) and `library` (criterion micro-benchmarks). |
 | `examples/generate.rs` | Writes a big fake project to a folder. |

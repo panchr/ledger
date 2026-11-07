@@ -88,19 +88,11 @@ impl Store {
             .unwrap_or_else(|| "ledger".into())
     }
 
-    /// Every `*.md` path in the issues folder. Only lists the directory; reads nothing.
+    /// Every issue file's path. Only lists the folder; reads nothing.
     fn issue_paths(&self) -> Result<Vec<PathBuf>> {
         let dir = self.issues_dir();
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("couldn't read {}", dir.display())),
-        };
-        Ok(entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
-            .collect())
+        let listing = list(&dir).with_context(|| format!("couldn't read {}", dir.display()))?;
+        Ok(listing.names().map(|name| dir.join(name)).collect())
     }
 
     /// Load every issue's metadata and title, for list-style commands.
@@ -156,17 +148,16 @@ impl Store {
         if exact.is_file() {
             return Ok(exact);
         }
-        let mut matches: Vec<PathBuf> = self
-            .issue_paths()?
-            .into_iter()
-            .filter(|p| p.file_stem().is_some_and(|s| s.to_string_lossy().contains(query)))
-            .collect();
+        let dir = self.issues_dir();
+        let listing = list(&dir).with_context(|| format!("couldn't read {}", dir.display()))?;
+        let mut matches: Vec<&str> =
+            listing.names().filter(|name| name.strip_suffix(".md").is_some_and(|id| id.contains(query))).collect();
         match matches.len() {
-            1 => Ok(matches.remove(0)),
+            1 => Ok(dir.join(matches[0])),
             0 => bail!("no issue matches '{query}'\nhint: run `ledger list --all` to see every issue"),
             n => {
-                matches.sort();
-                let ids: Vec<String> = matches.iter().map(|p| stem(p)).collect();
+                matches.sort_unstable();
+                let ids: Vec<&str> = matches.iter().map(|name| name.trim_end_matches(".md")).collect();
                 bail!("'{query}' matches {n} issues: {}\nhint: type a few more characters of the ID", ids.join(", "))
             }
         }
@@ -212,6 +203,115 @@ impl Store {
             }
         }
     }
+}
+
+/// The issue files in a folder, in the order the folder lists them: names
+/// only, nothing opened or checked.
+pub(crate) struct Listing {
+    /// Every name, each followed by a NUL so it can go straight to the kernel.
+    bytes: Vec<u8>,
+    /// Where each name starts in `bytes`.
+    starts: Vec<usize>,
+    /// The open folder, for checking files relative to it (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) folder: Option<fs::File>,
+}
+
+impl Listing {
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The `i`th name, with its trailing NUL.
+    pub(crate) fn name_with_nul(&self, i: usize) -> &[u8] {
+        let start = self.starts[i];
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.bytes.len());
+        &self.bytes[start..end]
+    }
+
+    pub(crate) fn name(&self, i: usize) -> &str {
+        let raw = self.name_with_nul(i);
+        // Only valid UTF-8 names are kept.
+        std::str::from_utf8(&raw[..raw.len() - 1]).unwrap_or_default()
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        (0..self.len()).map(|i| self.name(i))
+    }
+
+    fn push(&mut self, name: &[u8]) {
+        self.starts.push(self.bytes.len());
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(0);
+    }
+}
+
+/// Issue files are `*.md`; editors' hidden temp files start with a dot.
+pub(crate) fn is_issue_file(name: &str) -> bool {
+    name.ends_with(".md") && !name.starts_with('.')
+}
+
+/// List the issue files in `dir`. A missing folder lists as empty.
+///
+/// On Linux this asks the kernel directly: one `getdents64` call returns
+/// thousands of entries into a single buffer, which is several times cheaper
+/// than `std::fs::read_dir`, which allocates for every entry.
+#[cfg(target_os = "linux")]
+pub(crate) fn list(dir: &Path) -> std::io::Result<Listing> {
+    use std::os::fd::AsRawFd;
+
+    let mut listing = Listing { bytes: Vec::with_capacity(1 << 16), starts: Vec::new(), folder: None };
+    let folder = match fs::File::open(dir) {
+        Ok(folder) => folder,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
+        Err(e) => return Err(e),
+    };
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        // SAFETY: the folder is open and `buf` is writable for its whole length.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, folder.as_raw_fd(), buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n == 0 {
+            break;
+        }
+        let mut at = 0;
+        while at < n as usize {
+            // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
+            let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            let kind = buf[at + 18];
+            let raw = &buf[at + 19..at + reclen];
+            let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+            at += reclen;
+            // Regular files, or "unknown" on filesystems that don't say (checked later).
+            if (kind == libc::DT_REG || kind == libc::DT_UNKNOWN) && std::str::from_utf8(name).is_ok_and(is_issue_file)
+            {
+                listing.push(name);
+            }
+        }
+    }
+    listing.folder = Some(folder);
+    Ok(listing)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn list(dir: &Path) -> std::io::Result<Listing> {
+    let mut listing = Listing { bytes: Vec::new(), starts: Vec::new(), folder: None };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
+        Err(e) => return Err(e),
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| !t.is_dir())
+            && let Some(name) = entry.file_name().to_str()
+            && is_issue_file(name)
+        {
+            listing.push(name.as_bytes());
+        }
+    }
+    Ok(listing)
 }
 
 fn stem(path: &Path) -> String {
@@ -271,7 +371,18 @@ impl Issues {
     }
 
     pub fn get(&self, id: &str) -> Option<&Issue> {
-        self.index.find(hash(id), |&p| self.list[p].id() == id).map(|&p| &self.list[p])
+        self.position(id).map(|p| &self.list[p])
+    }
+
+    /// Where the issue with this ID is in `list`.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.index.find(hash(id), |&p| self.list[p].id() == id).copied()
+    }
+
+    /// Does `issue` wait on anything that isn't closed yet? Like `open_deps`,
+    /// but stops at the first one and allocates nothing.
+    pub fn has_open_deps(&self, issue: &Issue) -> bool {
+        issue.meta.deps.iter().any(|d| self.get(d).is_none_or(|dep| dep.status().is_active()))
     }
 
     /// Dependencies of `issue` that are not closed yet (missing ones count as open).
