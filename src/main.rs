@@ -62,6 +62,7 @@ fn run(command: Command) -> Result<()> {
         Command::Unlink { id, other } => unlink(&id, &other),
         Command::Note { id, text } => note(&id, text),
         Command::Edit { id } => edit(&id),
+        Command::Import { file, dry_run, json } => import(&file, dry_run, json),
     }
 }
 
@@ -437,6 +438,77 @@ fn edit(query: &str) -> Result<()> {
     let text = std::fs::read_to_string(&path)?;
     if let Err(e) = Issue::parse(&text, path.clone(), None) {
         eprintln!("{} {e:#}", yellow("warning:"));
+    }
+    Ok(())
+}
+
+fn import(file: &str, dry_run: bool, json: bool) -> Result<()> {
+    let yaml = if file == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        buf
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("couldn't read {file}"))?
+    };
+    let (store, _) = Store::discover_or_init()?;
+    let outcome = ledger::import::plan(&store, &yaml, &now())?;
+    if !dry_run {
+        ledger::import::write(&store, &outcome)?;
+    }
+
+    if json {
+        #[derive(serde::Serialize)]
+        struct Created<'a> {
+            key: Option<&'a str>,
+            #[serde(flatten)]
+            issue: render::IssueJson<'a>,
+        }
+        let items: Vec<Created> = outcome
+            .created
+            .iter()
+            .map(|p| Created { key: p.key.as_deref(), issue: render::to_json(&p.issue, false) })
+            .collect();
+        print_json(&items);
+        return Ok(());
+    }
+
+    let count = outcome.created.len();
+    let plural = if count == 1 { "" } else { "s" };
+    let source = if file == "-" { "stdin".to_string() } else { file.to_string() };
+    if dry_run {
+        println!(
+            "Would create {count} issue{plural} from {source}. {}",
+            dim("(dry run: nothing was written, and real IDs are picked on import)")
+        );
+    } else {
+        println!("Created {count} issue{plural} from {source}");
+    }
+    let id_w = outcome.created.iter().map(|p| p.issue.id().len() + 2 * p.depth).max().unwrap_or(0);
+    for planned in &outcome.created {
+        let issue = &planned.issue;
+        let indent = "  ".repeat(planned.depth);
+        let pad = " ".repeat(id_w - issue.id().len() - indent.len());
+        let mut line = format!("  {indent}{}{pad}  {}", id_text(issue.id()), issue.title());
+        if issue.meta.kind != issue::Kind::Task {
+            line.push_str(&format!("  {}", dim(issue.meta.kind.as_str())));
+        }
+        if !issue.meta.deps.is_empty() {
+            line.push_str(&format!("  {}", yellow(&format!("waits on {}", issue.meta.deps.join(", ")))));
+        }
+        println!("{line}");
+    }
+    if !outcome.updated.is_empty() {
+        let ids: Vec<String> = outcome.updated.iter().map(|i| id_text(i.id())).collect();
+        println!("{} {}", if dry_run { "Would also link back from" } else { "Also linked back from" }, ids.join(", "));
+    }
+    for cycle in &outcome.cycles {
+        let mut chain = cycle.clone();
+        chain.push(cycle[0].clone());
+        eprintln!(
+            "{} dependency loop: {}. These issues can never become ready.",
+            yellow("warning:"),
+            chain.join(" → ")
+        );
     }
     Ok(())
 }

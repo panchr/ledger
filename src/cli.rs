@@ -131,6 +131,20 @@ pub enum Command {
 
     /// Open an issue in your editor ($VISUAL or $EDITOR)
     Edit { id: String },
+
+    /// Create many issues at once from a YAML plan: epics, sub-issues,
+    /// dependencies, notes (run with --help for the format)
+    #[command(after_help = crate::import::SCHEMA_HELP)]
+    Import {
+        /// The plan file, or - to read it from stdin
+        file: String,
+        /// Check the plan and show what would be created, without writing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        /// Print the new issues as JSON, including each one's plan key
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
