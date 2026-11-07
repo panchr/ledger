@@ -25,7 +25,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::issue::{Issue, Kind, Meta, Status};
-use crate::store::{self, Issues, Store, load_file};
+use crate::store::{self, Issues, Store, load_summary};
 use crate::trace;
 
 /// Set this to any value but `0` to skip the index and read every file.
@@ -38,6 +38,10 @@ const MAGIC: &[u8; 8] = b"LEDGERIX";
 const VERSION: u32 = 3;
 /// Files modified this close to an index write are re-read next time.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
+/// Threads for re-reading many files at once (see `load_with_stats`).
+const READ_THREADS: usize = 64;
+/// Below this many files to re-read, starting extra threads isn't worth it.
+const MANY_FILES: usize = 1000;
 /// Stored instead of the real size for racy entries, so they never match.
 const RACY_SIZE: u64 = u64::MAX;
 
@@ -148,8 +152,17 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     trace::mark(|| format!("matched files to records ({} changed)", changed.len()));
 
     // Re-read what's new or changed, in parallel.
-    let reread: Vec<(usize, Result<Issue>)> =
-        changed.par_iter().map(|&pos| (pos, load_file(&dir.join(&scanned[pos].0)).map(into_summary))).collect();
+    let read = || -> Vec<(usize, Result<Issue>)> {
+        changed.par_iter().map(|&pos| (pos, load_summary(&dir.join(&scanned[pos].0)))).collect()
+    };
+    // With a cold file cache, re-reading is mostly waiting on the disk, and a
+    // disk (a cloud volume especially) serves many reads at once far faster
+    // than a few in a row. So a big re-read, like the first command in a fresh
+    // container, gets many more threads than there are cores.
+    let reread = match rayon::ThreadPoolBuilder::new().num_threads(READ_THREADS).build() {
+        Ok(pool) if changed.len() >= MANY_FILES => pool.install(read),
+        _ => read(),
+    };
     for (pos, issue) in reread {
         match issue {
             Ok(issue) => slots[pos] = Some(issue),
@@ -172,14 +185,6 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
 
     let issues = slots.into_iter().flatten().collect();
     Ok((Issues::new(issues), stats))
-}
-
-/// Drop the body, keeping what list-style commands need.
-fn into_summary(mut issue: Issue) -> Issue {
-    issue.body = String::new();
-    issue.meta.extra = Default::default();
-    issue.summary = true;
-    issue
 }
 
 /// List the folder and stamp every issue file, in the order the folder lists
