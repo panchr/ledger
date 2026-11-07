@@ -88,8 +88,7 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
                 .map(|&(name, stamp, record)| decode(record, dir.join(name), stamp.mtime_ns))
                 .collect();
             trace::mark(|| format!("decoded {} records", issues.len()));
-            let names: Vec<(&str, Stamp)> = records.into_iter().map(|(name, stamp, _)| (name, stamp)).collect();
-            (names, issues)
+            (records, issues)
         },
         || {
             let scanned = scan(&dir);
@@ -101,20 +100,76 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     let (old, mut old_issues) = old;
     let had_index = !old.is_empty();
 
-    // The common case: nothing changed, and the folder lists its files in the
-    // same order as last time. Then the decoded records are the answer as is.
-    let unchanged = old.len() == scanned.len()
-        && old
-            .par_iter()
-            .zip(&scanned)
-            .zip(&old_issues)
-            .all(|(((name, was), (now_name, now)), issue)| name == now_name && was == now && issue.is_some());
-    if unchanged {
-        let issues: Vec<Issue> = old_issues.into_iter().map(Option::unwrap).collect();
-        trace::mark(|| "every record is current".into());
+    // The common case: the folder lists the same files in the same order as
+    // last time. Then each record lines up with its file, and only files whose
+    // stamp moved (usually none, or the one a command just saved) are re-read.
+    let aligned = old.len() == scanned.len()
+        && old.par_iter().zip(&scanned).all(|((name, _, _), (now_name, _))| name == now_name);
+    if aligned {
+        let changed: Vec<usize> = (0..scanned.len())
+            .into_par_iter()
+            .with_min_len(4096)
+            .filter(|&pos| old[pos].1 != scanned[pos].1 || old_issues[pos].is_none())
+            .collect();
+        let mut stats = LoadStats { from_index: scanned.len() - changed.len(), ..LoadStats::default() };
+        if changed.is_empty() {
+            trace::mark(|| "every record is current".into());
+        } else {
+            trace::mark(|| format!("{} changed files", changed.len()));
+            // 0 = unchanged, 1 = re-read, 2 = couldn't be read (left out).
+            let mut state = vec![0u8; scanned.len()];
+            for (pos, issue) in reread(&dir, &scanned, &changed) {
+                match issue {
+                    Ok(issue) => {
+                        old_issues[pos] = Some(issue);
+                        state[pos] = 1;
+                        stats.reread += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("warning: skipping {e:#}");
+                        old_issues[pos] = None;
+                        state[pos] = 2;
+                    }
+                }
+            }
+            // A file saved in the last two seconds is stored as "re-read next
+            // time" whatever it says. If that's all that changed, the index on
+            // disk is already what a rewrite would produce.
+            let racy_after = nanos(Some(SystemTime::now() - RACY_WINDOW));
+            let still_racy = changed.iter().all(|&pos| {
+                let (was, now) = (old[pos].1, scanned[pos].1);
+                was.size == RACY_SIZE && was.mtime_ns == now.mtime_ns && now.mtime_ns >= racy_after
+            });
+            let buf = (!still_racy).then(|| {
+                // Unchanged records are copied byte for byte; only what was
+                // re-read is encoded again.
+                let entries = scanned.iter().zip(&old).zip(&old_issues).zip(&state).filter_map(
+                    |((((name, stamp), (_, _, raw)), issue), &state)| {
+                        let record = match state {
+                            0 => Record::Raw(raw),
+                            1 => Record::Encode(issue.as_ref()?),
+                            _ => return None,
+                        };
+                        Some((name.as_str(), *stamp, record))
+                    },
+                );
+                let buf = encode_index(entries);
+                trace::mark(|| "encoded the index".into());
+                buf
+            });
+            // Writing the file and building the answer don't depend on each
+            // other.
+            let (saved, issues) = rayon::join(
+                || buf.map(|buf| save_index(store, &index_path, &buf).is_ok()),
+                || Issues::new(into_issues(old_issues)),
+            );
+            stats.rewrote_index = saved == Some(true);
+            trace::mark(|| "built the answer".into());
+            refresh_names(store, &listing);
+            return Ok((issues, stats));
+        }
         refresh_names(store, &listing);
-        let stats = LoadStats { from_index: issues.len(), ..LoadStats::default() };
-        return Ok((Issues::new(issues), stats));
+        return Ok((Issues::new(into_issues(old_issues)), stats));
     }
 
     // Pair each file with its record. The index is written in the order the
@@ -152,19 +207,7 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     };
     trace::mark(|| format!("matched files to records ({} changed)", changed.len()));
 
-    // Re-read what's new or changed, in parallel.
-    let read = || -> Vec<(usize, Result<Issue>)> {
-        changed.par_iter().map(|&pos| (pos, load_summary(&dir.join(&scanned[pos].0)))).collect()
-    };
-    // With a cold file cache, re-reading is mostly waiting on the disk, and a
-    // disk (a cloud volume especially) serves many reads at once far faster
-    // than a few in a row. So a big re-read, like the first command in a fresh
-    // container, gets many more threads than there are cores.
-    let reread = match rayon::ThreadPoolBuilder::new().num_threads(READ_THREADS).build() {
-        Ok(pool) if changed.len() >= MANY_FILES => pool.install(read),
-        _ => read(),
-    };
-    for (pos, issue) in reread {
+    for (pos, issue) in reread(&dir, &scanned, &changed) {
         match issue {
             Ok(issue) => slots[pos] = Some(issue),
             Err(e) => {
@@ -178,15 +221,41 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
         let entries = scanned
             .iter()
             .zip(&slots)
-            .filter_map(|((name, stamp), issue)| Some((name.as_str(), *stamp, issue.as_ref()?)));
+            .filter_map(|((name, stamp), issue)| Some((name.as_str(), *stamp, Record::Encode(issue.as_ref()?))));
         // A failed write (say, a read-only checkout) only costs speed next time.
-        stats.rewrote_index = write_index(store, &index_path, entries).is_ok();
+        stats.rewrote_index = save_index(store, &index_path, &encode_index(entries)).is_ok();
         trace::mark(|| "rewrote the index".into());
     }
 
     refresh_names(store, &listing);
     let issues = slots.into_iter().flatten().collect();
     Ok((Issues::new(issues), stats))
+}
+
+/// Drop the files that couldn't be read. When there are none, which is nearly
+/// always, the list is unwrapped in place, without copying any issue.
+fn into_issues(issues: Vec<Option<Issue>>) -> Vec<Issue> {
+    if issues.iter().all(Option::is_some) {
+        issues.into_iter().map(Option::unwrap).collect()
+    } else {
+        issues.into_iter().flatten().collect()
+    }
+}
+
+/// Re-read the files at `changed` positions, in parallel.
+fn reread(dir: &Path, scanned: &[(String, Stamp)], changed: &[usize]) -> Vec<(usize, Result<Issue>)> {
+    let read = || changed.par_iter().map(|&pos| (pos, load_summary(&dir.join(&scanned[pos].0)))).collect();
+    // With a cold file cache, re-reading is mostly waiting on the disk, and a
+    // disk (a cloud volume especially) serves many reads at once far faster
+    // than a few in a row. So a big re-read, like the first command in a fresh
+    // container, gets many more threads than there are cores.
+    if changed.len() < MANY_FILES {
+        return read();
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(READ_THREADS).build() {
+        Ok(pool) => pool.install(read),
+        Err(_) => read(),
+    }
 }
 
 /// List the folder and stamp every issue file, in the order the folder lists
@@ -300,15 +369,14 @@ fn nanos(time: Option<SystemTime>) -> u64 {
 
 // ------------------------------------------------------------- writing ----
 
-fn write_index<'a>(
-    store: &Store,
-    path: &Path,
-    entries: impl Iterator<Item = (&'a str, Stamp, &'a Issue)>,
-) -> Result<()> {
-    let cache = store.root.join(CACHE_DIR);
-    fs::create_dir_all(&cache)?;
-    ensure_ignored(store);
+/// What to store for one file: a record kept from the old index, or an issue
+/// to encode.
+enum Record<'a> {
+    Raw(&'a [u8]),
+    Encode(&'a Issue),
+}
 
+fn encode_index<'a>(entries: impl Iterator<Item = (&'a str, Stamp, Record<'a>)>) -> Vec<u8> {
     let racy_after = nanos(Some(SystemTime::now() - RACY_WINDOW));
     let mut buf = Vec::with_capacity(entries.size_hint().0 * 160 + 16);
     buf.extend_from_slice(MAGIC);
@@ -318,7 +386,7 @@ fn write_index<'a>(
     let mut count = 0u32;
     // Each record: name, stamp, then the issue, prefixed by the issue's length
     // so a reader can skip to the next record without decoding this one.
-    for (name, stamp, issue) in entries {
+    for (name, stamp, record) in entries {
         count += 1;
         let size = if stamp.mtime_ns >= racy_after { RACY_SIZE } else { stamp.size };
         put_str(&mut buf, name);
@@ -326,16 +394,26 @@ fn write_index<'a>(
         buf.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
         let len_at = buf.len();
         buf.extend_from_slice(&0u32.to_le_bytes());
-        encode(&mut buf, issue);
+        match record {
+            Record::Raw(raw) => buf.extend_from_slice(raw),
+            Record::Encode(issue) => encode(&mut buf, issue),
+        }
         let len = (buf.len() - len_at - 4) as u32;
         buf[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
     }
     buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    buf
+}
 
+/// Write the index whole, then rename it into place.
+fn save_index(store: &Store, path: &Path, buf: &[u8]) -> Result<()> {
+    let cache = store.root.join(CACHE_DIR);
+    fs::create_dir_all(&cache)?;
+    ensure_ignored(store);
     let tmp = cache.join(format!(".index.tmp-{}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(&buf)?;
+        file.write_all(buf)?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
@@ -590,9 +668,33 @@ mod tests {
         let fresh = store.issues_dir().join(format!("{}.md", fixture::id(3)));
         backdate(&fresh, 0);
         load_with_stats(&store).unwrap();
-        // Written moments ago, so the index can't vouch for it yet.
+        // Written moments ago, so the index can't vouch for it yet. Rewriting
+        // the index wouldn't change that, so it's left alone.
         let (_, stats) = load_with_stats(&store).unwrap();
-        assert_eq!((stats.from_index, stats.reread), (9, 1));
+        assert_eq!((stats.from_index, stats.reread, stats.rewrote_index), (9, 1, false));
+    }
+
+    #[test]
+    fn an_edit_keeps_every_other_record() {
+        let (_dir, store) = project(300);
+        load_with_stats(&store).unwrap();
+        let edited = store.issues_dir().join(format!("{}.md", fixture::id(42)));
+        let text = fs::read_to_string(&edited).unwrap();
+        fs::write(
+            &edited,
+            text.replacen("status: open", "status: closed", 1).replacen("status: in_progress", "status: closed", 1),
+        )
+        .unwrap();
+        backdate(&edited, 1800);
+
+        let (issues, stats) = load_with_stats(&store).unwrap();
+        assert_eq!(stats, LoadStats { from_index: 299, reread: 1, removed: 0, rewrote_index: true });
+        assert_eq!(issues.get(&fixture::id(42)).unwrap().status(), Status::Closed);
+        // The rewritten index, with 299 records copied as they were, still
+        // says exactly what the files say.
+        let (again, stats) = load_with_stats(&store).unwrap();
+        assert_eq!(stats, LoadStats { from_index: 300, ..LoadStats::default() });
+        assert_eq!(summary(&again), summary(&store.load_all_files().unwrap()));
     }
 
     #[test]
