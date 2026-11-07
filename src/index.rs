@@ -93,11 +93,11 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
         },
         || {
             let scanned = scan(&dir);
-            trace::mark(|| format!("scanned the issues folder ({} files)", scanned.as_ref().map_or(0, Vec::len)));
+            trace::mark(|| format!("scanned the issues folder ({} files)", scanned.as_ref().map_or(0, |s| s.0.len())));
             scanned
         },
     );
-    let scanned = scanned?;
+    let (scanned, listing) = scanned?;
     let (old, mut old_issues) = old;
     let had_index = !old.is_empty();
 
@@ -112,6 +112,7 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     if unchanged {
         let issues: Vec<Issue> = old_issues.into_iter().map(Option::unwrap).collect();
         trace::mark(|| "every record is current".into());
+        refresh_names(store, &listing);
         let stats = LoadStats { from_index: issues.len(), ..LoadStats::default() };
         return Ok((Issues::new(issues), stats));
     }
@@ -183,20 +184,85 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
         trace::mark(|| "rewrote the index".into());
     }
 
+    refresh_names(store, &listing);
     let issues = slots.into_iter().flatten().collect();
     Ok((Issues::new(issues), stats))
 }
 
 /// List the folder and stamp every issue file, in the order the folder lists
 /// them. Opens no files.
-fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
+fn scan(dir: &Path) -> Result<(Vec<(String, Stamp)>, store::Listing)> {
     let listing = store::list(dir)?;
     trace::mark(|| format!("listed {} files", listing.len()));
-    Ok((0..listing.len())
+    let stamped = (0..listing.len())
         .into_par_iter()
         .with_min_len(512)
         .filter_map(|i| Some((listing.name(i).to_string(), stamp(&listing, dir, i)?)))
-        .collect())
+        .collect();
+    Ok((stamped, listing))
+}
+
+// ---------------------------------------------------------------- names ----
+//
+// Resolving a partial ID needs every file name, and listing 100,000 files
+// costs about 15 ms. So the names are cached too, in `.cache/names`, with the
+// folder's modified time when they were listed. Adding, removing or renaming
+// a file always changes that time, so while it still matches, the cached
+// names are exactly what a listing would return.
+
+const NAMES_FILE: &str = "names";
+const NAMES_MAGIC: &[u8; 8] = b"LEDGERNM";
+const NAMES_VERSION: u32 = 1;
+const NAMES_HEADER: usize = 8 + 4 + 8;
+
+/// The issues folder's file names, if the cache is still exact.
+pub(crate) fn cached_names(store: &Store) -> Option<store::Listing> {
+    let bytes = fs::read(store.root.join(CACHE_DIR).join(NAMES_FILE)).ok()?;
+    let mtime = names_header(&bytes)?;
+    let now = fs::metadata(store.issues_dir()).ok().and_then(|m| store::mtime_ns(&m))?;
+    if mtime != now {
+        return None;
+    }
+    store::Listing::from_bytes(bytes[NAMES_HEADER..].to_vec())
+}
+
+/// The folder time a names cache was written for.
+fn names_header(bytes: &[u8]) -> Option<u64> {
+    let mut r = Reader { bytes, pos: 0 };
+    if r.take(8)? != NAMES_MAGIC || r.u32()? != NAMES_VERSION {
+        return None;
+    }
+    r.u64()
+}
+
+/// Bring the names cache up to date with a fresh listing, if it isn't already.
+fn refresh_names(store: &Store, listing: &store::Listing) {
+    let Some(mtime) = listing.folder_mtime_ns else { return };
+    // Like a racy index entry: a change in the same clock tick as the listing
+    // might not move the folder's time, so a time this recent proves nothing.
+    if mtime >= nanos(Some(SystemTime::now() - RACY_WINDOW)) {
+        return;
+    }
+    let path = store.root.join(CACHE_DIR).join(NAMES_FILE);
+    let mut header = [0u8; NAMES_HEADER];
+    let current = fs::File::open(&path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .ok()
+        .and_then(|()| names_header(&header));
+    if current == Some(mtime) {
+        return;
+    }
+    let mut buf = Vec::with_capacity(NAMES_HEADER + listing.as_bytes().len());
+    buf.extend_from_slice(NAMES_MAGIC);
+    buf.extend_from_slice(&NAMES_VERSION.to_le_bytes());
+    buf.extend_from_slice(&mtime.to_le_bytes());
+    buf.extend_from_slice(listing.as_bytes());
+    // Like the index: written whole, then renamed into place.
+    let cache = store.root.join(CACHE_DIR);
+    let tmp = cache.join(format!(".names.tmp-{}", std::process::id()));
+    if fs::create_dir_all(&cache).is_ok() && fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 /// Check one listed file without opening it. `None` if it's gone or isn't a
@@ -548,13 +614,34 @@ mod tests {
         fs::write(issues.join(".led-temp.md"), "editor swap file").unwrap();
         fs::write(issues.join("notes.txt"), "not an issue").unwrap();
         fs::create_dir(issues.join("folder.md")).unwrap();
-        let mut names: Vec<String> = scan(&issues).unwrap().into_iter().map(|(name, _)| name).collect();
+        let mut names: Vec<String> = scan(&issues).unwrap().0.into_iter().map(|(name, _)| name).collect();
         names.sort();
         let mut expected: Vec<String> = (0..3).map(|i| format!("{}.md", fixture::id(i))).collect();
         expected.sort();
         assert_eq!(names, expected);
-        let stamp = scan(&issues).unwrap()[0].1;
+        let stamp = scan(&issues).unwrap().0[0].1;
         assert!(stamp.size > 0 && stamp.mtime_ns > 0);
+    }
+
+    #[test]
+    fn cached_names_last_until_the_folder_changes() {
+        let (_dir, store) = project(20);
+        let folder = || fs::File::open(store.issues_dir()).unwrap();
+        // A folder changed moments ago can't vouch for its listing yet.
+        load_with_stats(&store).unwrap();
+        assert!(cached_names(&store).is_none());
+
+        folder().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        load_with_stats(&store).unwrap();
+        let cached: Vec<String> = cached_names(&store).unwrap().names().map(String::from).collect();
+        let listed: Vec<String> = store::list(&store.issues_dir()).unwrap().names().map(String::from).collect();
+        assert_eq!(cached, listed);
+        assert_eq!(cached.len(), 20);
+
+        // Adding a file moves the folder's time, so the cache stops counting.
+        fs::write(store.issues_dir().join("new.md"), "---\nid: new\nstatus: open\n---\n# New\n").unwrap();
+        assert!(cached_names(&store).is_none());
+        assert!(store.resolve("new").is_ok());
     }
 
     #[test]
