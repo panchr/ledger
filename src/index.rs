@@ -15,6 +15,7 @@
 //! clock tick wouldn't change it. Such "racy" entries are always re-read until a
 //! later index write sees them as settled.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ const CACHE_DIR: &str = ".cache";
 const INDEX_FILE: &str = "index";
 const MAGIC: &[u8; 8] = b"LEDGERIX";
 /// Bump whenever the encoding or the indexed fields change.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Files modified this close to an index write are re-read next time.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 /// Stored instead of the real size for racy entries, so they never match.
@@ -69,12 +70,22 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     let dir = store.issues_dir();
     let index_path = index_path(store);
 
-    // Read the old index while the folder is being scanned.
-    let (bytes, scanned) = rayon::join(
+    // Decode the old index while the folder is being listed. Usually almost
+    // every record is still current, so the work is rarely wasted, and listing
+    // a folder leaves most cores idle anyway.
+    let bytes = std::sync::OnceLock::new();
+    let (old, scanned) = rayon::join(
         || {
-            let bytes = fs::read(&index_path).ok();
+            let bytes = bytes.get_or_init(|| fs::read(&index_path).ok());
             trace::mark(|| format!("read the index ({} bytes)", bytes.as_ref().map_or(0, Vec::len)));
-            bytes
+            let records = bytes.as_deref().and_then(records).unwrap_or_default();
+            let issues: Vec<Option<Issue>> = records
+                .par_iter()
+                .map(|&(name, stamp, record)| decode(record, dir.join(name), stamp.mtime_ns))
+                .collect();
+            trace::mark(|| format!("decoded {} records", issues.len()));
+            let names: Vec<(&str, Stamp)> = records.into_iter().map(|(name, stamp, _)| (name, stamp)).collect();
+            (names, issues)
         },
         || {
             let scanned = scan(&dir);
@@ -83,63 +94,83 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
         },
     );
     let scanned = scanned?;
-    let old = bytes.as_deref().and_then(records).unwrap_or_default();
-    trace::mark(|| format!("split the index into {} records", old.len()));
-    let had_index = bytes.is_some() && !old.is_empty();
+    let (old, mut old_issues) = old;
+    let had_index = !old.is_empty();
 
-    // Both lists are sorted by file name, so one pass pairs them up.
-    let mut keep: Vec<(&str, Stamp, &[u8])> = Vec::with_capacity(scanned.len());
-    let mut changed: Vec<(&str, Stamp)> = Vec::new();
-    let mut stats = LoadStats::default();
-    let mut o = old.iter().peekable();
-    for (name, stamp) in &scanned {
-        while o.next_if(|r| r.0 < name.as_str()).is_some() {
-            stats.removed += 1;
+    // The common case: nothing changed, and the folder lists its files in the
+    // same order as last time. Then the decoded records are the answer as is.
+    let unchanged = old.len() == scanned.len()
+        && old
+            .par_iter()
+            .zip(&scanned)
+            .zip(&old_issues)
+            .all(|(((name, was), (now_name, now)), issue)| name == now_name && was == now && issue.is_some());
+    if unchanged {
+        let issues: Vec<Issue> = old_issues.into_iter().map(Option::unwrap).collect();
+        trace::mark(|| "every record is current".into());
+        let stats = LoadStats { from_index: issues.len(), ..LoadStats::default() };
+        return Ok((Issues::new(issues), stats));
+    }
+
+    // Pair each file with its record. The index is written in the order the
+    // folder lists its files, so the same position almost always matches; a
+    // lookup table is built only once something has moved.
+    let mut slots: Vec<Option<Issue>> = Vec::with_capacity(scanned.len());
+    let mut changed: Vec<usize> = Vec::new();
+    let mut matched_names = 0;
+    let mut by_name: Option<HashMap<&str, usize>> = None;
+    for (pos, (name, stamp)) in scanned.iter().enumerate() {
+        let found = if old.get(pos).is_some_and(|o| o.0 == name) {
+            Some(pos)
+        } else {
+            by_name
+                .get_or_insert_with(|| old.iter().enumerate().map(|(i, o)| (o.0, i)).collect())
+                .get(name.as_str())
+                .copied()
+        };
+        if found.is_some() {
+            matched_names += 1;
         }
-        match o.next_if(|r| r.0 == name.as_str()) {
-            Some(&(_, was, record)) if was == *stamp => keep.push((name, *stamp, record)),
-            _ => changed.push((name, *stamp)),
+        match found {
+            Some(i) if old[i].1 == *stamp && old_issues[i].is_some() => slots.push(old_issues[i].take()),
+            _ => {
+                changed.push(pos);
+                slots.push(None);
+            }
         }
     }
-    stats.removed += o.count();
-    stats.from_index = keep.len();
-    stats.reread = changed.len();
-
-    // Decode what's unchanged and re-read what isn't, both in parallel.
-    let (decoded, reread) = rayon::join(
-        || {
-            keep.par_iter()
-                .map(|&(name, stamp, record)| decode(record, dir.join(name), stamp.mtime_ns).map(|i| (name, stamp, i)))
-                .collect::<Option<Vec<_>>>()
-        },
-        || {
-            changed
-                .par_iter()
-                .map(|&(name, stamp)| (name, stamp, load_file(&dir.join(name)).map(into_summary)))
-                .collect::<Vec<_>>()
-        },
-    );
-    trace::mark(|| format!("decoded {} records, re-read {} files", keep.len(), changed.len()));
-    let Some(mut entries) = decoded else {
-        // The index was damaged in a way the quick pass didn't catch. Start over.
-        let _ = fs::remove_file(&index_path);
-        return load_with_stats(store);
+    let mut stats = LoadStats {
+        from_index: scanned.len() - changed.len(),
+        reread: changed.len(),
+        removed: old.len() - matched_names,
+        rewrote_index: false,
     };
-    for (name, stamp, issue) in reread {
+    trace::mark(|| format!("matched files to records ({} changed)", changed.len()));
+
+    // Re-read what's new or changed, in parallel.
+    let reread: Vec<(usize, Result<Issue>)> =
+        changed.par_iter().map(|&pos| (pos, load_file(&dir.join(&scanned[pos].0)).map(into_summary))).collect();
+    for (pos, issue) in reread {
         match issue {
-            Ok(issue) => entries.push((name, stamp, issue)),
-            Err(e) => eprintln!("warning: skipping {e:#}"),
+            Ok(issue) => slots[pos] = Some(issue),
+            Err(e) => {
+                eprintln!("warning: skipping {e:#}");
+                stats.reread -= 1;
+            }
         }
     }
 
-    if stats.reread > 0 || stats.removed > 0 || (!had_index && !entries.is_empty()) {
-        entries.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if !changed.is_empty() || stats.removed > 0 || (!had_index && !scanned.is_empty()) {
+        let entries = scanned
+            .iter()
+            .zip(&slots)
+            .filter_map(|((name, stamp), issue)| Some((name.as_str(), *stamp, issue.as_ref()?)));
         // A failed write (say, a read-only checkout) only costs speed next time.
-        stats.rewrote_index = write_index(store, &index_path, &entries).is_ok();
+        stats.rewrote_index = write_index(store, &index_path, entries).is_ok();
         trace::mark(|| "rewrote the index".into());
     }
 
-    let issues = entries.into_iter().map(|(_, _, issue)| issue).collect();
+    let issues = slots.into_iter().flatten().collect();
     Ok((Issues::new(issues), stats))
 }
 
@@ -151,15 +182,45 @@ fn into_summary(mut issue: Issue) -> Issue {
     issue
 }
 
-/// List the folder and stamp every `.md` file, in parallel. Opens no files.
+/// List the folder and stamp every `.md` file, in the order the folder lists
+/// them. Opens no files.
+///
+/// Listing a folder is one thread's work, but checking each file isn't, so
+/// batches of entries are stamped on other threads while the listing goes on.
 fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
-    let entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
-        Ok(read) => read.filter_map(|e| e.ok()).collect(),
+    const BATCH: usize = 2048;
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let mut stamped: Vec<(String, Stamp)> = entries
-        .into_par_iter()
+    let done = std::sync::Mutex::new(Vec::new());
+    rayon::scope(|s| {
+        let mut batch = Vec::with_capacity(BATCH);
+        let mut n = 0;
+        for entry in read.flatten() {
+            batch.push(entry);
+            if batch.len() == BATCH {
+                let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
+                let done = &done;
+                s.spawn(move |_| {
+                    let stamped = stamp(full);
+                    done.lock().unwrap().push((n, stamped));
+                });
+                n += 1;
+            }
+        }
+        let last = stamp(batch);
+        done.lock().unwrap().push((n, last));
+    });
+    let mut batches = done.into_inner().unwrap();
+    batches.sort_unstable_by_key(|(n, _)| *n);
+    Ok(batches.into_iter().flat_map(|(_, b)| b).collect())
+}
+
+fn stamp(entries: Vec<fs::DirEntry>) -> Vec<(String, Stamp)> {
+    entries
+        .into_iter()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             if !name.ends_with(".md") || name.starts_with('.') {
@@ -172,9 +233,7 @@ fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
             }
             Some((name, Stamp { size: meta.len(), mtime_ns: nanos(meta.modified().ok()) }))
         })
-        .collect();
-    stamped.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(stamped)
+        .collect()
 }
 
 fn nanos(time: Option<SystemTime>) -> u64 {
@@ -183,19 +242,26 @@ fn nanos(time: Option<SystemTime>) -> u64 {
 
 // ------------------------------------------------------------- writing ----
 
-fn write_index(store: &Store, path: &Path, entries: &[(&str, Stamp, Issue)]) -> Result<()> {
+fn write_index<'a>(
+    store: &Store,
+    path: &Path,
+    entries: impl Iterator<Item = (&'a str, Stamp, &'a Issue)>,
+) -> Result<()> {
     let cache = store.root.join(CACHE_DIR);
     fs::create_dir_all(&cache)?;
     ensure_ignored(store);
 
     let racy_after = nanos(Some(SystemTime::now() - RACY_WINDOW));
-    let mut buf = Vec::with_capacity(entries.len() * 160 + 16);
+    let mut buf = Vec::with_capacity(entries.size_hint().0 * 160 + 16);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let count_at = buf.len();
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    let mut count = 0u32;
     // Each record: name, stamp, then the issue, prefixed by the issue's length
     // so a reader can skip to the next record without decoding this one.
     for (name, stamp, issue) in entries {
+        count += 1;
         let size = if stamp.mtime_ns >= racy_after { RACY_SIZE } else { stamp.size };
         put_str(&mut buf, name);
         buf.extend_from_slice(&size.to_le_bytes());
@@ -206,6 +272,7 @@ fn write_index(store: &Store, path: &Path, entries: &[(&str, Stamp, Issue)]) -> 
         let len = (buf.len() - len_at - 4) as u32;
         buf[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
     }
+    buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
 
     let tmp = cache.join(format!(".index.tmp-{}", std::process::id()));
     {
@@ -270,8 +337,8 @@ fn put_opt(buf: &mut Vec<u8>, s: Option<&str>) {
 // ------------------------------------------------------------- reading ----
 
 /// The quick pass: each record's name, stamp, and undecoded bytes, in file
-/// order (sorted by name). `None` means "no usable index": missing, an older
-/// version, unsorted, or cut short. The caller then re-reads every file.
+/// order. `None` means "no usable index": missing, an older version, or cut
+/// short. The caller then re-reads every file.
 fn records(bytes: &[u8]) -> Option<Vec<(&str, Stamp, &[u8])>> {
     let mut r = Reader { bytes, pos: 0 };
     if r.take(8)? != MAGIC || r.u32()? != VERSION {
@@ -284,9 +351,6 @@ fn records(bytes: &[u8]) -> Option<Vec<(&str, Stamp, &[u8])>> {
         let stamp = Stamp { size: r.u64()?, mtime_ns: r.u64()? };
         let len = r.u32()? as usize;
         let record = r.take(len)?;
-        if out.last().is_some_and(|last| last.0 >= name) {
-            return None;
-        }
         out.push((name, stamp, record));
     }
     (r.pos == bytes.len()).then_some(out)
