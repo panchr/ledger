@@ -274,6 +274,12 @@ impl Issues {
         self.index.find(hash(id), |&p| self.list[p].id() == id).map(|&p| &self.list[p])
     }
 
+    /// Does `issue` wait on anything that isn't closed yet? Like `open_deps`,
+    /// but stops at the first one and allocates nothing.
+    pub fn has_open_deps(&self, issue: &Issue) -> bool {
+        issue.meta.deps.iter().any(|d| self.get(d).is_none_or(|dep| dep.status().is_active()))
+    }
+
     /// Dependencies of `issue` that are not closed yet (missing ones count as open).
     pub fn open_deps<'a>(&'a self, issue: &'a Issue) -> Vec<&'a str> {
         issue

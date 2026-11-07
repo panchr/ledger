@@ -100,7 +100,13 @@ fn push_styled(out: &mut String, code: &str, parts: &[&str]) {
 
 /// Append `count` spaces.
 fn push_spaces(out: &mut String, count: usize) {
-    out.extend(std::iter::repeat_n(' ', count));
+    const SPACES: &str = "                                                                ";
+    let mut left = count;
+    while left > 0 {
+        let n = left.min(SPACES.len());
+        out.push_str(&SPACES[..n]);
+        left -= n;
+    }
 }
 
 pub fn status_text(status: Status) -> String {
@@ -140,73 +146,100 @@ pub enum Note {
 /// ```text
 /// lg-a1b2  ◐ In progress  P1 High    Fix crash when saving    #ui
 /// ```
-pub fn print_rows(issues: &[&Issue], note: impl Fn(&Issue) -> Note) {
+pub fn print_rows(issues: &[&Issue], note: impl Fn(&Issue) -> Note + Sync) {
+    use rayon::prelude::*;
     /// Long titles aren't padded past this, so one outlier doesn't push every note far right.
     const MAX_TITLE_PAD: usize = 50;
+    /// Rows formatted per task. Big enough that splitting the work costs little.
+    const CHUNK: usize = 2048;
 
-    let notes: Vec<Note> = issues.iter().map(|issue| note(issue)).collect();
+    let notes: Vec<Note> = issues.par_iter().map(|issue| note(issue)).collect();
     let has_note = |issue: &Issue, note: &Note| match note {
         Note::None => false,
         Note::Tags => !issue.meta.tags.is_empty(),
         Note::WaitingOn(ids) => !ids.is_empty(),
     };
-    let mut id_w = 0;
-    let mut status_w = 0;
-    let mut prio_w = 0;
-    let mut title_w = 0;
-    for (issue, note) in issues.iter().zip(&notes) {
-        id_w = id_w.max(issue.id().chars().count());
-        status_w = status_w.max(issue.status().label().len() + 2);
-        prio_w = prio_w.max(priority_label(issue.meta.priority).len() + 3);
-        if has_note(issue, note) {
-            title_w = title_w.max(issue.title().chars().count().min(MAX_TITLE_PAD));
-        }
-    }
+    // Column widths, as the widest of each column across all rows.
+    let (id_w, status_w, prio_w, title_w) = issues
+        .par_iter()
+        .zip(&notes)
+        .map(|(issue, note)| {
+            let title_w = if has_note(issue, note) { width(issue.title()).min(MAX_TITLE_PAD) } else { 0 };
+            (
+                width(issue.id()),
+                issue.status().label().len() + 2,
+                priority_label(issue.meta.priority).len() + 3,
+                title_w,
+            )
+        })
+        .reduce(|| (0, 0, 0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1), a.2.max(b.2), a.3.max(b.3)));
 
-    // Roughly 100 bytes a row; one buffer, one write.
-    let mut out = String::with_capacity(issues.len() * 100);
-    for (issue, note) in issues.iter().zip(&notes) {
-        let status = issue.status();
-        let priority = issue.meta.priority;
-        let prio_label = priority_label(priority);
-        let title = issue.title();
+    let chunks: Vec<String> = issues
+        .par_chunks(CHUNK)
+        .zip(notes.par_chunks(CHUNK))
+        .map(|(issues, notes)| {
+            // Roughly 100 bytes a row.
+            let mut out = String::with_capacity(issues.len() * 100);
+            for (issue, note) in issues.iter().zip(notes) {
+                let status = issue.status();
+                let priority = issue.meta.priority;
+                let prio_label = priority_label(priority);
+                let title = issue.title();
 
-        push_styled(&mut out, CYAN, &[issue.id()]);
-        push_spaces(&mut out, id_w - issue.id().chars().count() + 2);
-        push_styled(&mut out, status_code(status), &[status.symbol(), " ", status.label()]);
-        push_spaces(&mut out, status_w - status.label().len() - 2 + 2);
-        push_styled(&mut out, priority_code(priority), &[PRIORITY_TAGS[priority.min(4) as usize], " ", prio_label]);
-        push_spaces(&mut out, prio_w - prio_label.len() - 3 + 2);
-        push_styled(&mut out, if status == Status::Closed { DIM } else { PLAIN }, &[title]);
+                push_styled(&mut out, CYAN, &[issue.id()]);
+                push_spaces(&mut out, id_w - width(issue.id()) + 2);
+                push_styled(&mut out, status_code(status), &[status.symbol(), " ", status.label()]);
+                push_spaces(&mut out, status_w - status.label().len() - 2 + 2);
+                push_styled(
+                    &mut out,
+                    priority_code(priority),
+                    &[PRIORITY_TAGS[priority.min(4) as usize], " ", prio_label],
+                );
+                push_spaces(&mut out, prio_w - prio_label.len() - 3 + 2);
+                push_styled(&mut out, if status == Status::Closed { DIM } else { PLAIN }, &[title]);
 
-        if has_note(issue, note) {
-            push_spaces(&mut out, title_w.saturating_sub(title.chars().count()) + 2);
-            match note {
-                Note::None => {}
-                Note::Tags => {
-                    let styled = color_enabled();
-                    if styled {
-                        out.push_str("\x1b[2m");
-                    }
-                    for (n, tag) in issue.meta.tags.iter().enumerate() {
-                        out.push_str(if n == 0 { "#" } else { " #" });
-                        out.push_str(tag);
-                    }
-                    if styled {
-                        out.push_str("\x1b[0m");
+                if has_note(issue, note) {
+                    push_spaces(&mut out, title_w.saturating_sub(width(title)) + 2);
+                    match note {
+                        Note::None => {}
+                        Note::Tags => {
+                            let styled = color_enabled();
+                            if styled {
+                                out.push_str("\x1b[2m");
+                            }
+                            for (n, tag) in issue.meta.tags.iter().enumerate() {
+                                out.push_str(if n == 0 { "#" } else { " #" });
+                                out.push_str(tag);
+                            }
+                            if styled {
+                                out.push_str("\x1b[0m");
+                            }
+                        }
+                        Note::WaitingOn(ids) => {
+                            let joined = ids.join(", ");
+                            push_styled(&mut out, YELLOW, &["waiting on ", &joined]);
+                        }
                     }
                 }
-                Note::WaitingOn(ids) => {
-                    let joined = ids.join(", ");
-                    push_styled(&mut out, YELLOW, &["waiting on ", &joined]);
-                }
+                out.push('\n');
             }
-        }
-        out.push('\n');
-    }
+            out
+        })
+        .collect();
+    crate::trace::mark(|| format!("formatted {} rows", issues.len()));
     // Write straight to the locked handle: no line buffering, no formatting machinery.
     use std::io::Write as _;
-    let _ = std::io::stdout().lock().write_all(out.as_bytes());
+    let mut stdout = std::io::stdout().lock();
+    for chunk in &chunks {
+        if stdout.write_all(chunk.as_bytes()).is_err() {
+            break;
+        }
+    }
+}
+
+/// How many columns `text` takes up. ASCII, the usual case, needs no decoding.
+fn width(text: &str) -> usize {
+    if text.is_ascii() { text.len() } else { text.chars().count() }
 }
 
 /// "3 issues" footer, or a friendly empty-state line. Terminal only.
