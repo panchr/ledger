@@ -149,7 +149,10 @@ impl Store {
             return Ok(exact);
         }
         let dir = self.issues_dir();
-        let listing = list(&dir).with_context(|| format!("couldn't read {}", dir.display()))?;
+        let listing = match crate::index::cached_names(self) {
+            Some(listing) => listing,
+            None => list(&dir).with_context(|| format!("couldn't read {}", dir.display()))?,
+        };
         let mut matches: Vec<&str> =
             listing.names().filter(|name| name.strip_suffix(".md").is_some_and(|id| id.contains(query))).collect();
         match matches.len() {
@@ -215,9 +218,31 @@ pub(crate) struct Listing {
     /// The open folder, for checking files relative to it (Linux only).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) folder: Option<fs::File>,
+    /// The folder's modified time, taken just before listing it. It changes
+    /// whenever a file is added, removed or renamed in it.
+    pub(crate) folder_mtime_ns: Option<u64>,
 }
 
 impl Listing {
+    /// The raw form, as written to the names cache: each name followed by NUL.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Rebuild a listing from `as_bytes`.
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Option<Listing> {
+        if bytes.last().is_some_and(|&b| b != 0) || std::str::from_utf8(&bytes).is_err() {
+            return None;
+        }
+        let mut starts = Vec::with_capacity(bytes.len() / 12);
+        let mut at = 0;
+        while at < bytes.len() {
+            starts.push(at);
+            at += bytes[at..].iter().position(|&b| b == 0)? + 1;
+        }
+        Some(Listing { bytes, starts, folder: None, folder_mtime_ns: None })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.starts.len()
     }
@@ -246,6 +271,12 @@ impl Listing {
     }
 }
 
+/// A file's modified time in nanoseconds since 1970.
+pub(crate) fn mtime_ns(meta: &fs::Metadata) -> Option<u64> {
+    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
 /// Issue files are `*.md`; editors' hidden temp files start with a dot.
 pub(crate) fn is_issue_file(name: &str) -> bool {
     name.ends_with(".md") && !name.starts_with('.')
@@ -260,12 +291,14 @@ pub(crate) fn is_issue_file(name: &str) -> bool {
 pub(crate) fn list(dir: &Path) -> std::io::Result<Listing> {
     use std::os::fd::AsRawFd;
 
-    let mut listing = Listing { bytes: Vec::with_capacity(1 << 16), starts: Vec::new(), folder: None };
+    let mut listing =
+        Listing { bytes: Vec::with_capacity(1 << 16), starts: Vec::new(), folder: None, folder_mtime_ns: None };
     let folder = match fs::File::open(dir) {
         Ok(folder) => folder,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
         Err(e) => return Err(e),
     };
+    listing.folder_mtime_ns = folder.metadata().ok().and_then(|m| mtime_ns(&m));
     let mut buf = vec![0u8; 1 << 20];
     loop {
         // SAFETY: the folder is open and `buf` is writable for its whole length.
@@ -297,7 +330,8 @@ pub(crate) fn list(dir: &Path) -> std::io::Result<Listing> {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn list(dir: &Path) -> std::io::Result<Listing> {
-    let mut listing = Listing { bytes: Vec::new(), starts: Vec::new(), folder: None };
+    let mut listing = Listing { bytes: Vec::new(), starts: Vec::new(), folder: None, folder_mtime_ns: None };
+    listing.folder_mtime_ns = fs::metadata(dir).ok().and_then(|m| mtime_ns(&m));
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(listing),
@@ -331,6 +365,75 @@ pub(crate) fn load_file(path: &Path) -> Result<Issue> {
     };
     let (text, modified) = read().with_context(|| format!("couldn't read {}", path.display()))?;
     Issue::parse(&text, path.to_path_buf(), modified)
+}
+
+/// Load what the index keeps (metadata and title) without reading the whole
+/// file, when the title comes early, as it almost always does.
+///
+/// A pasted log can make an issue file 100 KB or more, but its frontmatter and
+/// title fit in the first few KB. On a cold file cache, reading only those
+/// pages is most of the difference between seconds and a fraction of one.
+/// The result is a summary, like an issue from the index: no body.
+pub(crate) fn load_summary(path: &Path) -> Result<Issue> {
+    use std::io::Read;
+    /// Enough for the frontmatter and title of nearly every issue.
+    const HEAD: usize = 4096;
+
+    let read = || -> std::io::Result<(String, Option<std::time::SystemTime>)> {
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let len = meta.len() as usize;
+        let modified = meta.modified().ok();
+        let mut text = Vec::with_capacity(len.min(HEAD) + 1);
+        if len > HEAD {
+            // Read just the head, and tell the kernel not to read ahead past it.
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: a plain hint on an open file; it can't affect memory.
+                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+            }
+            (&mut file).take(HEAD as u64).read_to_end(&mut text)?;
+            // The head may end partway through a character; what's whole is enough.
+            let valid = std::str::from_utf8(&text).map_or_else(|e| e.valid_up_to(), str::len);
+            if let Some(end) = head_through_title(std::str::from_utf8(&text[..valid]).unwrap_or_default()) {
+                text.truncate(end);
+                return Ok((String::from_utf8(text).unwrap_or_default(), modified));
+            }
+        }
+        // A small file, or the title wasn't in the head: read the rest.
+        file.read_to_end(&mut text)?;
+        let text = String::from_utf8(text)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
+        Ok((text, modified))
+    };
+    let (text, modified) = read().with_context(|| format!("couldn't read {}", path.display()))?;
+    Ok(Issue::parse(&text, path.to_path_buf(), modified)?.into_summary())
+}
+
+/// If `head` holds the whole frontmatter and the line that decides the title,
+/// how much of it to keep: everything through that line.
+fn head_through_title(head: &str) -> Option<usize> {
+    let mut lines = head.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end_matches(['\r', '\n']).trim_start_matches('\u{feff}') != "---" {
+        return None;
+    }
+    let mut at = first.len();
+    let mut in_front = true;
+    for line in lines {
+        at += line.len();
+        if !line.ends_with('\n') {
+            // Cut off: we can't tell what this line is yet.
+            return None;
+        }
+        if in_front {
+            in_front = line.trim_end() != "---";
+        } else if line.starts_with("# ") {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The first letter of each word in the project name (`my-cool_app` → `mca`),
@@ -404,7 +507,30 @@ fn hash(id: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::id_prefix;
+    use super::{id_prefix, load_file, load_summary};
+
+    #[test]
+    fn summaries_read_only_the_head_but_match_the_whole_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let front = "---\nid: lg-a1b2\nstatus: open\ndeps: []\nlinks: []\ntype: task\npriority: 2\ntags: [ui]\n---\n";
+        let log = "log line that goes on for a while\n".repeat(400);
+        let cases = [
+            ("early", format!("{front}# Early title\n\n{log}"), "Early title"),
+            ("late", format!("{front}{log}# Late title\n"), "Late title"),
+            ("none", format!("{front}{log}"), "Untitled"),
+            ("small", format!("{front}# Small\n"), "Small"),
+            ("crlf", format!("{}# Windows\r\n{log}", front.replace('\n', "\r\n")), "Windows"),
+        ];
+        for (name, text, title) in cases {
+            let path = dir.path().join(format!("{name}.md"));
+            std::fs::write(&path, &text).unwrap();
+            let summary = load_summary(&path).unwrap();
+            let full = load_file(&path).unwrap().into_summary();
+            assert_eq!(summary.title, title, "{name}");
+            assert_eq!(format!("{:?}", summary.meta), format!("{:?}", full.meta), "{name}");
+            assert!(summary.summary && summary.body.is_empty(), "{name}");
+        }
+    }
 
     #[test]
     fn prefixes() {

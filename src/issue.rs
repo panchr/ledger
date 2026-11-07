@@ -217,6 +217,15 @@ impl Issue {
         Ok(Issue::new(meta, body.to_string(), path, modified))
     }
 
+    /// Drop the body, keeping what list-style commands need. The result is a
+    /// summary, which must never be saved.
+    pub fn into_summary(mut self) -> Issue {
+        self.body = String::new();
+        self.meta.extra = Default::default();
+        self.summary = true;
+        self
+    }
+
     /// Render the issue back into its on-disk form.
     pub fn to_file_string(&self) -> String {
         assert!(!self.summary, "bug: tried to write {} from the index, which has no body", self.id());
