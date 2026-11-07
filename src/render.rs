@@ -58,36 +58,69 @@ pub fn cyan(t: &str) -> String {
     paint("36", t)
 }
 
-/// Pad `text` to `width` visible characters, then color it.
-fn padded(text: &str, width: usize, style: fn(&str) -> String) -> String {
-    let pad = width.saturating_sub(text.chars().count());
-    format!("{}{}", style(text), " ".repeat(pad))
-}
+/// ANSI style codes. An empty code means "no styling".
+const PLAIN: &str = "";
+const CYAN: &str = "36";
+const DIM: &str = "2";
+const YELLOW: &str = "33";
 
-fn status_style(status: Status) -> fn(&str) -> String {
+fn status_code(status: Status) -> &'static str {
     match status {
-        Status::Open => |t| t.to_string(),
-        Status::InProgress => yellow,
-        Status::Closed => green,
+        Status::Open => PLAIN,
+        Status::InProgress => YELLOW,
+        Status::Closed => "32",
     }
 }
 
-fn priority_style(priority: u8) -> fn(&str) -> String {
+fn priority_code(priority: u8) -> &'static str {
     match priority {
-        0 => |t| bold(&red(t)),
-        1 => red,
-        2 => |t| t.to_string(),
-        _ => dim,
+        0 => "1;31",
+        1 => "31",
+        2 => PLAIN,
+        _ => DIM,
     }
+}
+
+/// Append `parts` to `out`, styled with `code`. Builds no intermediate strings,
+/// which matters when printing 100,000 rows.
+fn push_styled(out: &mut String, code: &str, parts: &[&str]) {
+    let styled = !code.is_empty() && color_enabled();
+    if styled {
+        out.push_str("\x1b[");
+        out.push_str(code);
+        out.push('m');
+    }
+    for part in parts {
+        out.push_str(part);
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+}
+
+/// Append `count` spaces.
+fn push_spaces(out: &mut String, count: usize) {
+    out.extend(std::iter::repeat_n(' ', count));
 }
 
 pub fn status_text(status: Status) -> String {
-    status_style(status)(&format!("{} {}", status.symbol(), status.label()))
+    let mut out = String::new();
+    push_styled(&mut out, status_code(status), &[status.symbol(), " ", status.label()]);
+    out
 }
 
 pub fn priority_text(priority: u8) -> String {
-    priority_style(priority)(&format!("P{priority} {}", priority_label(priority)))
+    let mut out = String::new();
+    push_styled(
+        &mut out,
+        priority_code(priority),
+        &[PRIORITY_TAGS[priority.min(4) as usize], " ", priority_label(priority)],
+    );
+    out
 }
+
+/// `P0`…`P4`, without formatting a number for every row.
+const PRIORITY_TAGS: [&str; 5] = ["P0", "P1", "P2", "P3", "P4"];
 
 pub fn id_text(id: &str) -> String {
     cyan(id)
@@ -111,48 +144,69 @@ pub fn print_rows(issues: &[&Issue], note: impl Fn(&Issue) -> Note) {
     /// Long titles aren't padded past this, so one outlier doesn't push every note far right.
     const MAX_TITLE_PAD: usize = 50;
 
-    let notes: Vec<String> = issues
-        .iter()
-        .map(|issue| match note(issue) {
-            Note::None => String::new(),
-            Note::Tags => issue.meta.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "),
-            Note::WaitingOn(ids) => format!("waiting on {}", ids.join(", ")),
-        })
-        .collect();
-    let width = |f: &dyn Fn(&Issue) -> usize| issues.iter().map(|i| f(i)).max().unwrap_or(0);
-    let id_w = width(&|i| i.id().chars().count());
-    let status_w = width(&|i| i.status().label().chars().count() + 2);
-    let prio_w = width(&|i| priority_label(i.meta.priority).len() + 3);
-    let title_w = issues
-        .iter()
-        .zip(&notes)
-        .filter(|(_, n)| !n.is_empty())
-        .map(|(i, _)| i.title().chars().count().min(MAX_TITLE_PAD))
-        .max()
-        .unwrap_or(0);
+    let notes: Vec<Note> = issues.iter().map(|issue| note(issue)).collect();
+    let has_note = |issue: &Issue, note: &Note| match note {
+        Note::None => false,
+        Note::Tags => !issue.meta.tags.is_empty(),
+        Note::WaitingOn(ids) => !ids.is_empty(),
+    };
+    let mut id_w = 0;
+    let mut status_w = 0;
+    let mut prio_w = 0;
+    let mut title_w = 0;
+    for (issue, note) in issues.iter().zip(&notes) {
+        id_w = id_w.max(issue.id().chars().count());
+        status_w = status_w.max(issue.status().label().len() + 2);
+        prio_w = prio_w.max(priority_label(issue.meta.priority).len() + 3);
+        if has_note(issue, note) {
+            title_w = title_w.max(issue.title().chars().count().min(MAX_TITLE_PAD));
+        }
+    }
 
-    let mut out = String::new();
+    // Roughly 100 bytes a row; one buffer, one write.
+    let mut out = String::with_capacity(issues.len() * 100);
     for (issue, note) in issues.iter().zip(&notes) {
         let status = issue.status();
-        let status_label = format!("{} {}", status.symbol(), status.label());
-        let prio_label = format!("P{} {}", issue.meta.priority, priority_label(issue.meta.priority));
-        let title_style: fn(&str) -> String = if status == Status::Closed { dim } else { |t| t.to_string() };
-        let _ = write!(
-            out,
-            "{}  {}  {}  ",
-            padded(issue.id(), id_w, cyan),
-            padded(&status_label, status_w, status_style(status)),
-            padded(&prio_label, prio_w, priority_style(issue.meta.priority)),
-        );
-        if note.is_empty() {
-            out.push_str(&title_style(issue.title()));
-        } else {
-            let note_style = if note.starts_with("waiting") { yellow } else { dim };
-            let _ = write!(out, "{}  {}", padded(issue.title(), title_w, title_style), note_style(note));
+        let priority = issue.meta.priority;
+        let prio_label = priority_label(priority);
+        let title = issue.title();
+
+        push_styled(&mut out, CYAN, &[issue.id()]);
+        push_spaces(&mut out, id_w - issue.id().chars().count() + 2);
+        push_styled(&mut out, status_code(status), &[status.symbol(), " ", status.label()]);
+        push_spaces(&mut out, status_w - status.label().len() - 2 + 2);
+        push_styled(&mut out, priority_code(priority), &[PRIORITY_TAGS[priority.min(4) as usize], " ", prio_label]);
+        push_spaces(&mut out, prio_w - prio_label.len() - 3 + 2);
+        push_styled(&mut out, if status == Status::Closed { DIM } else { PLAIN }, &[title]);
+
+        if has_note(issue, note) {
+            push_spaces(&mut out, title_w.saturating_sub(title.chars().count()) + 2);
+            match note {
+                Note::None => {}
+                Note::Tags => {
+                    let styled = color_enabled();
+                    if styled {
+                        out.push_str("\x1b[2m");
+                    }
+                    for (n, tag) in issue.meta.tags.iter().enumerate() {
+                        out.push_str(if n == 0 { "#" } else { " #" });
+                        out.push_str(tag);
+                    }
+                    if styled {
+                        out.push_str("\x1b[0m");
+                    }
+                }
+                Note::WaitingOn(ids) => {
+                    let joined = ids.join(", ");
+                    push_styled(&mut out, YELLOW, &["waiting on ", &joined]);
+                }
+            }
         }
         out.push('\n');
     }
-    print!("{out}");
+    // Write straight to the locked handle: no line buffering, no formatting machinery.
+    use std::io::Write as _;
+    let _ = std::io::stdout().lock().write_all(out.as_bytes());
 }
 
 /// "3 issues" footer, or a friendly empty-state line. Terminal only.

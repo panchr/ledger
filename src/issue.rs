@@ -127,7 +127,7 @@ fn default_priority() -> u8 {
 }
 
 /// Everything stored in an issue's frontmatter.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Meta {
     pub id: String,
     pub status: Status,
@@ -205,7 +205,7 @@ impl Issue {
     pub fn parse(text: &str, path: PathBuf, modified: Option<SystemTime>) -> Result<Issue> {
         let (front, body) = split_frontmatter(text)
             .with_context(|| format!("{} has no frontmatter block (it should start with ---)", path.display()))?;
-        let meta: Meta = serde_yaml_ng::from_str(front)
+        let meta = crate::frontmatter::parse(front)
             .with_context(|| format!("{} has frontmatter ledger can't read", path.display()))?;
         Ok(Issue { meta, body: body.to_string(), path, modified })
     }

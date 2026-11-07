@@ -1,10 +1,11 @@
 //! ledger: a fast, human-friendly issue tracker that lives in your repository.
 
-mod cli;
-mod graph;
-mod issue;
-mod render;
-mod store;
+use ledger::{cli, graph, issue, render, store};
+
+// mimalloc is noticeably faster than the system allocator when a command
+// allocates for 100,000 issues across many threads.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
