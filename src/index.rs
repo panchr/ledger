@@ -25,7 +25,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::issue::{Issue, Kind, Meta, Status};
-use crate::store::{Issues, Store, load_file};
+use crate::store::{self, Issues, Store, load_file};
 use crate::trace;
 
 /// Set this to any value but `0` to skip the index and read every file.
@@ -182,111 +182,45 @@ fn into_summary(mut issue: Issue) -> Issue {
     issue
 }
 
-/// List the folder and stamp every `.md` file, in the order the folder lists
+/// List the folder and stamp every issue file, in the order the folder lists
 /// them. Opens no files.
-#[cfg(not(target_os = "linux"))]
 fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
-    let entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
-        Ok(read) => read.flatten().collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    Ok(entries
-        .par_iter()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if !is_issue_file(&name) {
-                return None;
-            }
-            // DirEntry::metadata stats relative to the open folder: no path lookups.
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some((name, Stamp { size: meta.len(), mtime_ns: nanos(meta.modified().ok()) }))
-        })
-        .collect())
-}
-
-/// List the folder and stamp every `.md` file, in the order the folder lists
-/// them. Opens no files.
-///
-/// On Linux this talks to the kernel directly: one `getdents64` call lists
-/// thousands of entries into a single buffer, and each file is then checked
-/// with `fstatat` relative to the open folder. That's about twice as fast as
-/// going through `std::fs::DirEntry`, which allocates for every entry.
-#[cfg(target_os = "linux")]
-fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
-    use std::os::fd::AsRawFd;
-
-    let folder = match fs::File::open(dir) {
-        Ok(folder) => folder,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let fd = folder.as_raw_fd();
-
-    // Every candidate name, each followed by a NUL so `fstatat` can use it in
-    // place, plus where each one starts.
-    let mut names: Vec<u8> = Vec::with_capacity(1 << 20);
-    let mut starts: Vec<usize> = Vec::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        // SAFETY: `fd` is an open folder and `buf` is writable for its whole length.
-        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        if n == 0 {
-            break;
-        }
-        let mut at = 0;
-        while at < n as usize {
-            // struct linux_dirent64 { u64 d_ino; i64 d_off; u16 d_reclen; u8 d_type; char d_name[]; }
-            let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-            let kind = buf[at + 18];
-            let raw = &buf[at + 19..at + reclen];
-            let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
-            at += reclen;
-            // Regular files, or "unknown" on filesystems that don't say; fstatat checks those.
-            if (kind == libc::DT_REG || kind == libc::DT_UNKNOWN) && std::str::from_utf8(name).is_ok_and(is_issue_file)
-            {
-                starts.push(names.len());
-                names.extend_from_slice(name);
-                names.push(0);
-            }
-        }
-    }
-    trace::mark(|| format!("listed {} files", starts.len()));
-
-    let names = &names;
-    Ok(starts
-        .par_iter()
+    let listing = store::list(dir)?;
+    trace::mark(|| format!("listed {} files", listing.len()));
+    Ok((0..listing.len())
+        .into_par_iter()
         .with_min_len(512)
-        .filter_map(|&start| {
-            let end = start + names[start..].iter().position(|&b| b == 0)?;
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            // SAFETY: the name is NUL-terminated, and `st` is written before it's read.
-            let st = unsafe {
-                if libc::fstatat(fd, names[start..].as_ptr().cast(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
-                    return None;
-                }
-                st.assume_init()
-            };
-            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-                return None;
-            }
-            let mtime_ns = (st.st_mtime as u64).wrapping_mul(1_000_000_000).wrapping_add(st.st_mtime_nsec as u64);
-            // Checked as UTF-8 above.
-            let name = std::str::from_utf8(&names[start..end]).ok()?.to_string();
-            Some((name, Stamp { size: st.st_size as u64, mtime_ns }))
-        })
+        .filter_map(|i| Some((listing.name(i).to_string(), stamp(&listing, dir, i)?)))
         .collect())
 }
 
-/// Issue files are `*.md`; editors' hidden temp files start with a dot.
-fn is_issue_file(name: &str) -> bool {
-    name.ends_with(".md") && !name.starts_with('.')
+/// Check one listed file without opening it. `None` if it's gone or isn't a
+/// regular file.
+#[cfg(target_os = "linux")]
+fn stamp(listing: &store::Listing, _dir: &Path, i: usize) -> Option<Stamp> {
+    use std::os::fd::AsRawFd;
+    let folder = listing.folder.as_ref()?.as_raw_fd();
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the name is NUL-terminated, and `st` is only read once fstatat has filled it.
+    let st = unsafe {
+        if libc::fstatat(folder, listing.name_with_nul(i).as_ptr().cast(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+            != 0
+        {
+            return None;
+        }
+        st.assume_init()
+    };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return None;
+    }
+    let mtime_ns = (st.st_mtime as u64).wrapping_mul(1_000_000_000).wrapping_add(st.st_mtime_nsec as u64);
+    Some(Stamp { size: st.st_size as u64, mtime_ns })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stamp(listing: &store::Listing, dir: &Path, i: usize) -> Option<Stamp> {
+    let meta = fs::symlink_metadata(dir.join(listing.name(i))).ok()?;
+    meta.is_file().then(|| Stamp { size: meta.len(), mtime_ns: nanos(meta.modified().ok()) })
 }
 
 fn nanos(time: Option<SystemTime>) -> u64 {
