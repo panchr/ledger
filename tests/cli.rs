@@ -1,0 +1,170 @@
+//! End-to-end tests: run the real binary against a temporary project.
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use tempfile::TempDir;
+
+struct Project {
+    dir: TempDir,
+}
+
+impl Project {
+    fn new() -> Project {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        Project { dir }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::cargo_bin("ledger").unwrap();
+        cmd.current_dir(self.dir.path()).env_remove("LEDGER_DIR").env("NO_COLOR", "1");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = self.cmd().args(args).output().unwrap();
+        assert!(out.status.success(), "ledger {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn create(&self, title: &str, extra: &[&str]) -> String {
+        let mut args = vec!["create", title, "-q", "-a", "Tester"];
+        args.extend_from_slice(extra);
+        self.run(&args).trim().to_string()
+    }
+
+    fn file(&self, id: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(format!(".ledger/issues/{id}.md"))).unwrap()
+    }
+}
+
+#[test]
+fn create_writes_a_readable_file() {
+    let p = Project::new();
+    let id = p.create("Fix the login page", &["-t", "bug", "-p", "1", "--tags", "ui,auth", "-d", "It loops."]);
+    let file = p.file(&id);
+    assert!(file.starts_with(&format!("---\nid: {id}\nstatus: open\ndeps: []\nlinks: []\n")));
+    assert!(file.contains(
+        "type: bug\npriority: 1\nassignee: Tester\ntags: [ui, auth]\n---\n# Fix the login page\n\nIt loops.\n"
+    ));
+}
+
+#[test]
+fn ready_and_blocked_follow_dependencies() {
+    let p = Project::new();
+    let a = p.create("Ship it", &[]);
+    let b = p.create("Write docs", &[]);
+    p.run(&["dep", &a, &b]);
+
+    let ready = p.run(&["ready"]);
+    assert!(ready.contains(&b) && !ready.contains(&a));
+    let blocked = p.run(&["blocked"]);
+    assert!(blocked.contains(&a) && blocked.contains(&format!("waiting on {b}")));
+
+    p.run(&["close", &b]);
+    assert!(p.run(&["ready"]).contains(&a));
+    assert!(p.run(&["blocked"]).trim().is_empty());
+}
+
+#[test]
+fn partial_ids_resolve() {
+    let p = Project::new();
+    let id = p.create("Only one", &[]);
+    let suffix = &id[id.len() - 3..];
+    p.run(&["start", suffix]);
+    assert!(p.file(&id).contains("status: in_progress"));
+}
+
+#[test]
+fn unknown_id_explains_itself() {
+    let p = Project::new();
+    p.create("Something", &[]);
+    p.cmd().args(["show", "nope"]).assert().failure().stderr(predicate::str::contains("no issue matches 'nope'"));
+}
+
+#[test]
+fn list_hides_closed_unless_asked() {
+    let p = Project::new();
+    let open = p.create("Still open", &[]);
+    let done = p.create("All done", &[]);
+    p.run(&["close", &done]);
+    let list = p.run(&["list"]);
+    assert!(list.contains(&open) && !list.contains(&done));
+    assert!(p.run(&["list", "--all"]).contains(&done));
+    assert!(p.run(&["list", "--status", "closed"]).contains(&done));
+    assert!(p.run(&["closed"]).contains(&done));
+}
+
+#[test]
+fn links_are_symmetric() {
+    let p = Project::new();
+    let a = p.create("A", &[]);
+    let b = p.create("B", &[]);
+    p.run(&["link", &a, &b]);
+    assert!(p.file(&a).contains(&format!("links: [{b}]")));
+    assert!(p.file(&b).contains(&format!("links: [{a}]")));
+    p.run(&["unlink", &b, &a]);
+    assert!(p.file(&a).contains("links: []"));
+    assert!(p.file(&b).contains("links: []"));
+}
+
+#[test]
+fn notes_append_with_timestamps() {
+    let p = Project::new();
+    let id = p.create("Noted", &[]);
+    p.run(&["note", &id, "first", "note"]);
+    p.cmd().args(["add-note", &id]).write_stdin("from stdin\n").assert().success();
+    let file = p.file(&id);
+    assert_eq!(file.matches("## Notes").count(), 1);
+    assert!(file.contains("first note") && file.contains("from stdin"));
+}
+
+#[test]
+fn dep_tree_and_cycles() {
+    let p = Project::new();
+    let a = p.create("A", &[]);
+    let b = p.create("B", &[]);
+    let c = p.create("C", &[]);
+    p.run(&["dep", &a, &b]);
+    p.run(&["dep", &b, &c]);
+    let tree = p.run(&["dep", "tree", &a]);
+    assert!(tree.contains(&format!("└── {b}")) && tree.contains(&format!("    └── {c}")));
+
+    p.run(&["dep", "cycle"]);
+    p.cmd().args(["dep", &c, &a]).assert().success().stderr(predicate::str::contains("loop"));
+    p.cmd().args(["dep", "cycle"]).assert().failure().stdout(predicate::str::contains("Loop 1"));
+}
+
+#[test]
+fn show_json_includes_body() {
+    let p = Project::new();
+    let id = p.create("Jsonable", &["-d", "Body text"]);
+    let out = p.run(&["show", &id, "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["title"], "Jsonable");
+    assert!(v["body"].as_str().unwrap().contains("Body text"));
+}
+
+#[test]
+fn unknown_frontmatter_keys_survive_edits() {
+    let p = Project::new();
+    let id = p.create("Keep my keys", &[]);
+    let path = p.dir.path().join(format!(".ledger/issues/{id}.md"));
+    let text = p.file(&id).replacen("---\n# ", "estimate: 3\n---\n# ", 1);
+    std::fs::write(&path, text).unwrap();
+    p.run(&["start", &id]);
+    assert!(p.file(&id).contains("estimate: 3"));
+}
+
+#[test]
+fn a_broken_file_does_not_hide_the_rest() {
+    let p = Project::new();
+    let id = p.create("Fine", &[]);
+    std::fs::write(p.dir.path().join(".ledger/issues/broken.md"), "not frontmatter").unwrap();
+    p.cmd()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&id))
+        .stderr(predicate::str::contains("warning: skipping"));
+}
