@@ -13,7 +13,6 @@
 //! Reads are parallel: every command that needs more than one issue loads the
 //! whole directory with rayon, parsing each file on its own thread.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -104,11 +103,23 @@ impl Store {
             .collect())
     }
 
-    /// Load and parse every issue, in parallel.
+    /// Load every issue's metadata and title, for list-style commands.
+    ///
+    /// Uses the index (see `index.rs`), which re-reads only files that changed
+    /// since the last run. Set `LEDGER_NO_INDEX=1` to read every file instead.
+    /// Issues returned here are summaries: no body, and never saved.
+    pub fn load_all(&self) -> Result<Issues> {
+        if std::env::var_os(crate::index::ENV_DISABLE).is_some_and(|v| !v.is_empty() && v != "0") {
+            return self.load_all_files();
+        }
+        crate::index::load(self)
+    }
+
+    /// Read and parse every issue file in full, in parallel.
     ///
     /// Files that can't be parsed are reported on stderr and skipped, so one
     /// bad hand-edit doesn't hide every other issue.
-    pub fn load_all(&self) -> Result<Issues> {
+    pub fn load_all_files(&self) -> Result<Issues> {
         let paths = self.issue_paths()?;
         let results: Vec<Result<Issue>> = paths.into_par_iter().map(|p| load_file(&p)).collect();
         let mut issues = Vec::with_capacity(results.len());
@@ -119,6 +130,11 @@ impl Store {
             }
         }
         Ok(Issues::new(issues))
+    }
+
+    /// Load one issue, in full, from its path.
+    pub fn load_path(&self, path: &Path) -> Result<Issue> {
+        load_file(path)
     }
 
     /// Load a single issue by (partial) ID without reading the others.
@@ -202,7 +218,7 @@ fn stem(path: &Path) -> String {
     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn load_file(path: &Path) -> Result<Issue> {
+pub(crate) fn load_file(path: &Path) -> Result<Issue> {
     use std::io::Read;
     // One open, one fstat, one read: the metadata comes from the open handle
     // and also sizes the buffer, so there's no second lookup by path.
@@ -234,17 +250,28 @@ pub fn id_prefix(project: &str) -> String {
 /// All issues in a project, indexed by ID.
 pub struct Issues {
     pub list: Vec<Issue>,
-    index: HashMap<String, usize>,
+    /// Positions in `list`, looked up by ID. The table stores only positions
+    /// and hashes each ID from `list` when needed, so building it copies no
+    /// strings. FxHash is much faster than the default hasher for short IDs,
+    /// and IDs come from the user's own repo, so hash flooding isn't a concern.
+    index: hashbrown::HashTable<usize>,
 }
 
 impl Issues {
     pub fn new(list: Vec<Issue>) -> Issues {
-        let index = list.iter().enumerate().map(|(i, issue)| (issue.id().to_string(), i)).collect();
+        let mut index = hashbrown::HashTable::with_capacity(list.len());
+        for (pos, issue) in list.iter().enumerate() {
+            let id = issue.id();
+            // Later duplicates of an ID are ignored, matching first-wins lookups.
+            if index.find(hash(id), |&p: &usize| list[p].id() == id).is_none() {
+                index.insert_unique(hash(id), pos, |&p: &usize| hash(list[p].id()));
+            }
+        }
         Issues { list, index }
     }
 
     pub fn get(&self, id: &str) -> Option<&Issue> {
-        self.index.get(id).map(|&i| &self.list[i])
+        self.index.find(hash(id), |&p| self.list[p].id() == id).map(|&p| &self.list[p])
     }
 
     /// Dependencies of `issue` that are not closed yet (missing ones count as open).
@@ -257,6 +284,11 @@ impl Issues {
             .map(String::as_str)
             .collect()
     }
+}
+
+fn hash(id: &str) -> u64 {
+    use std::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one(id)
 }
 
 #[cfg(test)]

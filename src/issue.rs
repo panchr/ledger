@@ -158,8 +158,15 @@ pub struct Meta {
 #[derive(Debug, Clone)]
 pub struct Issue {
     pub meta: Meta,
-    /// Everything after the closing `---`, byte for byte.
+    /// The first `# Heading` in the body, or "Untitled".
+    pub title: String,
+    /// Everything after the closing `---`, byte for byte. Empty when the issue
+    /// came from the index, which only keeps what list-style commands need
+    /// (see `summary`).
     pub body: String,
+    /// True when only the metadata and title were loaded (from the index).
+    /// Such an issue has no body and must never be saved.
+    pub summary: bool,
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
 }
@@ -173,14 +180,14 @@ impl Issue {
         self.meta.status
     }
 
+    /// A fully loaded issue.
+    pub fn new(meta: Meta, body: String, path: PathBuf, modified: Option<SystemTime>) -> Issue {
+        Issue { title: title_of(&body).to_string(), meta, body, summary: false, path, modified }
+    }
+
     /// The first `# Heading` in the body, or "Untitled".
     pub fn title(&self) -> &str {
-        self.body
-            .lines()
-            .find_map(|line| line.strip_prefix("# "))
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Untitled")
+        &self.title
     }
 
     /// The body with the title heading (and the blank line after it) removed.
@@ -207,11 +214,12 @@ impl Issue {
             .with_context(|| format!("{} has no frontmatter block (it should start with ---)", path.display()))?;
         let meta = crate::frontmatter::parse(front)
             .with_context(|| format!("{} has frontmatter ledger can't read", path.display()))?;
-        Ok(Issue { meta, body: body.to_string(), path, modified })
+        Ok(Issue::new(meta, body.to_string(), path, modified))
     }
 
     /// Render the issue back into its on-disk form.
     pub fn to_file_string(&self) -> String {
+        assert!(!self.summary, "bug: tried to write {} from the index, which has no body", self.id());
         let m = &self.meta;
         let mut out = String::with_capacity(self.body.len() + 256);
         out.push_str("---\n");
@@ -274,6 +282,11 @@ pub fn new_body(title: &str, description: Option<&str>, design: Option<&str>, ac
         body.push_str(&format!("\n## Acceptance Criteria\n\n{}\n", a.trim_end()));
     }
     body
+}
+
+/// The first `# Heading` in a body, or "Untitled".
+pub fn title_of(body: &str) -> &str {
+    body.lines().find_map(|line| line.strip_prefix("# ")).map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Untitled")
 }
 
 fn split_line(s: &str) -> (&str, &str) {

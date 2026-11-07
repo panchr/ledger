@@ -5,6 +5,7 @@ pub mod cli;
 pub mod fixture;
 pub mod frontmatter;
 pub mod graph;
+pub mod index;
 pub mod issue;
 pub mod render;
 pub mod store;
