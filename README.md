@@ -60,8 +60,8 @@ ge9` finds `led-ge9d`.
 | `status <ID> <STATUS>` | Set status directly: `open`, `in_progress`, or `closed`. |
 | `dep <ID> <OTHER>` | Say that `ID` can't be done until `OTHER` is closed. |
 | `undep <ID> <OTHER>` | Remove that dependency. |
-| `dep tree <ID>` | Draw everything an issue depends on. |
-| `dep cycle` | Find dependency loops (exits with an error if there are any). |
+| `dep tree <ID>` | Draw everything an issue depends on. Add `--json` for a nested tree. |
+| `dep cycle` | Find dependency loops (exits with an error if there are any). Add `--json` for a list of loops. |
 | `link <ID> <ID>...` | Mark issues as related. Links always go both ways. |
 | `unlink <ID> <ID>` | Remove a link. |
 | `note <ID> [TEXT]` | Add a timestamped note. Leave out the text to read from stdin. |
@@ -110,8 +110,8 @@ every field.
 
 ### Scripts and agents
 
-- `--json` on `show`, `list`, `ready`, `blocked`, and `closed` prints
-  structured output.
+- `--json` on `show`, `list`, `ready`, `blocked`, `closed`, `dep tree`,
+  `dep cycle`, and `import` prints structured output.
 - `ledger create --quiet` prints only the new ID:
   `id=$(ledger create "Title" -q)`.
 - Colors and summary lines only appear in a terminal. Piped output is plain,

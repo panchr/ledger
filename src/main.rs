@@ -51,8 +51,8 @@ fn run(command: Command) -> Result<()> {
         Command::Close { ids } => set_status_many(&ids, Status::Closed),
         Command::Reopen { ids } => set_status_many(&ids, Status::Open),
         Command::Status { id, status } => set_status_many(&[id], status),
-        Command::Dep { action: Some(DepAction::Tree { id, full }), .. } => dep_tree(&id, full),
-        Command::Dep { action: Some(DepAction::Cycle), .. } => dep_cycle(),
+        Command::Dep { action: Some(DepAction::Tree { id, full, json }), .. } => dep_tree(&id, full, json),
+        Command::Dep { action: Some(DepAction::Cycle { json }), .. } => dep_cycle(json),
         Command::Dep { action: None, id, depends_on } => match (id, depends_on) {
             (Some(id), Some(dep)) => dep_add(&id, &dep),
             _ => bail!("usage: ledger dep <ID> <DEPENDS_ON>  (or `ledger dep tree <ID>`, `ledger dep cycle`)"),
@@ -311,17 +311,29 @@ fn dep_remove(query: &str, dep_query: &str) -> Result<()> {
     Ok(())
 }
 
-fn dep_tree(query: &str, full: bool) -> Result<()> {
+fn dep_tree(query: &str, full: bool, json: bool) -> Result<()> {
     let store = Store::discover()?;
     let id = store.resolve_id(query)?;
     let all = load_all(&store)?;
-    print!("{}", graph::dep_tree(all, &id, full));
+    if json {
+        print_json(&graph::dep_tree_json(all, &id, full));
+    } else {
+        print!("{}", graph::dep_tree(all, &id, full));
+    }
     Ok(())
 }
 
-fn dep_cycle() -> Result<()> {
+fn dep_cycle(json: bool) -> Result<()> {
     let all = load_all(&Store::discover()?)?;
     let cycles = graph::find_cycles(all);
+    if json {
+        print_json(&cycles);
+        // Same exit status as the text output, so scripts can rely on either.
+        if !cycles.is_empty() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if cycles.is_empty() {
         println!("No dependency loops. {}", dim("Every open issue can eventually become ready."));
         return Ok(());

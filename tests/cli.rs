@@ -136,6 +136,35 @@ fn dep_tree_and_cycles() {
 }
 
 #[test]
+fn dep_tree_and_cycles_as_json() {
+    let p = Project::new();
+    let a = p.create("A", &[]);
+    let b = p.create("B", &[]);
+    let c = p.create("C", &[]);
+    p.run(&["dep", &a, &b]);
+    p.run(&["dep", &a, &c]);
+    p.run(&["dep", &b, &c]);
+    let tree: serde_json::Value = serde_json::from_str(&p.run(&["dep", "tree", &a, "--json"])).unwrap();
+    assert_eq!(tree["id"], a.as_str());
+    assert_eq!(tree["status"], "open");
+    let deps = tree["deps"].as_array().unwrap();
+    assert_eq!(deps.len(), 2);
+    // c is reached twice; the second time it's marked rather than expanded.
+    let repeats: Vec<_> = serde_json::to_string(&tree).unwrap().matches("shown_above").map(str::to_owned).collect();
+    assert_eq!(repeats.len(), 1);
+
+    assert_eq!(p.run(&["dep", "cycle", "--json"]).trim(), "[]");
+    p.run(&["dep", &c, &a]);
+    let out = p.cmd().args(["dep", "cycle", "--json"]).assert().failure().get_output().stdout.clone();
+    let cycles: Vec<Vec<String>> = serde_json::from_slice(&out).unwrap();
+    // Two loops exist (a→b→c→a and a→c→a). Which ones are reported depends on
+    // the order the search visits the random IDs, but every loop runs
+    // through a and c.
+    assert!(!cycles.is_empty());
+    assert!(cycles.iter().all(|l| l.contains(&a) && l.contains(&c)));
+}
+
+#[test]
 fn show_json_includes_body() {
     let p = Project::new();
     let id = p.create("Jsonable", &["-d", "Body text"]);

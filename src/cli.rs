@@ -155,9 +155,16 @@ pub enum DepAction {
         /// Expand repeated issues every time instead of once
         #[arg(long)]
         full: bool,
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Find dependency loops among open issues
-    Cycle,
+    Cycle {
+        /// Print as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
