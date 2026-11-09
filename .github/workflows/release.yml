@@ -1,10 +1,13 @@
 name: Release
 
 # Push a tag like v0.2.0 to publish a release. Running it by hand from the
-# Actions tab only builds the binaries, which is a handy dry run.
+# Actions tab, or a pull request that changes how ledger is built, only builds
+# the binaries, which is a handy dry run.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "Cargo.toml", "Cargo.lock"]
   workflow_dispatch:
 
 env:
@@ -34,7 +37,8 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="ledger-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # On a pull request the ref is "13/merge", which can't be a file name.
+          name="ledger-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
           if [[ "${{ matrix.target }}" == *windows* ]]; then
