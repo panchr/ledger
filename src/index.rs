@@ -15,6 +15,7 @@
 //! clock tick wouldn't change it. Such "racy" entries are always re-read until a
 //! later index write sees them as settled.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,8 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use crate::issue::{Issue, Kind, Meta, Status};
-use crate::store::{Issues, Store, load_file};
+use crate::store::{self, Issues, Store, load_summary};
+use crate::trace;
 
 /// Set this to any value but `0` to skip the index and read every file.
 pub const ENV_DISABLE: &str = "LEDGER_NO_INDEX";
@@ -33,9 +35,13 @@ const CACHE_DIR: &str = ".cache";
 const INDEX_FILE: &str = "index";
 const MAGIC: &[u8; 8] = b"LEDGERIX";
 /// Bump whenever the encoding or the indexed fields change.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Files modified this close to an index write are re-read next time.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
+/// Threads for re-reading many files at once (see `load_with_stats`).
+const READ_THREADS: usize = 64;
+/// Below this many files to re-read, starting extra threads isn't worth it.
+const MANY_FILES: usize = 1000;
 /// Stored instead of the real size for racy entries, so they never match.
 const RACY_SIZE: u64 = u64::MAX;
 
@@ -68,98 +74,293 @@ pub fn load_with_stats(store: &Store) -> Result<(Issues, LoadStats)> {
     let dir = store.issues_dir();
     let index_path = index_path(store);
 
-    // Read the old index while the folder is being scanned.
-    let (bytes, scanned) = rayon::join(|| fs::read(&index_path).ok(), || scan(&dir));
-    let scanned = scanned?;
-    let old = bytes.as_deref().and_then(records).unwrap_or_default();
-    let had_index = bytes.is_some() && !old.is_empty();
-
-    // Both lists are sorted by file name, so one pass pairs them up.
-    let mut keep: Vec<(&str, Stamp, &[u8])> = Vec::with_capacity(scanned.len());
-    let mut changed: Vec<(&str, Stamp)> = Vec::new();
-    let mut stats = LoadStats::default();
-    let mut o = old.iter().peekable();
-    for (name, stamp) in &scanned {
-        while o.next_if(|r| r.0 < name.as_str()).is_some() {
-            stats.removed += 1;
-        }
-        match o.next_if(|r| r.0 == name.as_str()) {
-            Some(&(_, was, record)) if was == *stamp => keep.push((name, *stamp, record)),
-            _ => changed.push((name, *stamp)),
-        }
-    }
-    stats.removed += o.count();
-    stats.from_index = keep.len();
-    stats.reread = changed.len();
-
-    // Decode what's unchanged and re-read what isn't, both in parallel.
-    let (decoded, reread) = rayon::join(
+    // Decode the old index while the folder is being listed. Usually almost
+    // every record is still current, so the work is rarely wasted, and listing
+    // a folder leaves most cores idle anyway.
+    let bytes = std::sync::OnceLock::new();
+    let (old, scanned) = rayon::join(
         || {
-            keep.par_iter()
-                .map(|&(name, stamp, record)| decode(record, dir.join(name), stamp.mtime_ns).map(|i| (name, stamp, i)))
-                .collect::<Option<Vec<_>>>()
+            let bytes = bytes.get_or_init(|| fs::read(&index_path).ok());
+            trace::mark(|| format!("read the index ({} bytes)", bytes.as_ref().map_or(0, Vec::len)));
+            let records = bytes.as_deref().and_then(records).unwrap_or_default();
+            let issues: Vec<Option<Issue>> = records
+                .par_iter()
+                .map(|&(name, stamp, record)| decode(record, dir.join(name), stamp.mtime_ns))
+                .collect();
+            trace::mark(|| format!("decoded {} records", issues.len()));
+            (records, issues)
         },
         || {
-            changed
-                .par_iter()
-                .map(|&(name, stamp)| (name, stamp, load_file(&dir.join(name)).map(into_summary)))
-                .collect::<Vec<_>>()
+            let scanned = scan(&dir);
+            trace::mark(|| format!("scanned the issues folder ({} files)", scanned.as_ref().map_or(0, |s| s.0.len())));
+            scanned
         },
     );
-    let Some(mut entries) = decoded else {
-        // The index was damaged in a way the quick pass didn't catch. Start over.
-        let _ = fs::remove_file(&index_path);
-        return load_with_stats(store);
+    let (scanned, listing) = scanned?;
+    let (old, mut old_issues) = old;
+    let had_index = !old.is_empty();
+
+    // The common case: the folder lists the same files in the same order as
+    // last time. Then each record lines up with its file, and only files whose
+    // stamp moved (usually none, or the one a command just saved) are re-read.
+    let aligned = old.len() == scanned.len()
+        && old.par_iter().zip(&scanned).all(|((name, _, _), (now_name, _))| name == now_name);
+    if aligned {
+        let changed: Vec<usize> = (0..scanned.len())
+            .into_par_iter()
+            .with_min_len(4096)
+            .filter(|&pos| old[pos].1 != scanned[pos].1 || old_issues[pos].is_none())
+            .collect();
+        let mut stats = LoadStats { from_index: scanned.len() - changed.len(), ..LoadStats::default() };
+        if changed.is_empty() {
+            trace::mark(|| "every record is current".into());
+        } else {
+            trace::mark(|| format!("{} changed files", changed.len()));
+            // 0 = unchanged, 1 = re-read, 2 = couldn't be read (left out).
+            let mut state = vec![0u8; scanned.len()];
+            for (pos, issue) in reread(&dir, &scanned, &changed) {
+                match issue {
+                    Ok(issue) => {
+                        old_issues[pos] = Some(issue);
+                        state[pos] = 1;
+                        stats.reread += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("warning: skipping {e:#}");
+                        old_issues[pos] = None;
+                        state[pos] = 2;
+                    }
+                }
+            }
+            // A file saved in the last two seconds is stored as "re-read next
+            // time" whatever it says. If that's all that changed, the index on
+            // disk is already what a rewrite would produce.
+            let racy_after = nanos(Some(SystemTime::now() - RACY_WINDOW));
+            let still_racy = changed.iter().all(|&pos| {
+                let (was, now) = (old[pos].1, scanned[pos].1);
+                was.size == RACY_SIZE && was.mtime_ns == now.mtime_ns && now.mtime_ns >= racy_after
+            });
+            let buf = (!still_racy).then(|| {
+                // Unchanged records are copied byte for byte; only what was
+                // re-read is encoded again.
+                let entries = scanned.iter().zip(&old).zip(&old_issues).zip(&state).filter_map(
+                    |((((name, stamp), (_, _, raw)), issue), &state)| {
+                        let record = match state {
+                            0 => Record::Raw(raw),
+                            1 => Record::Encode(issue.as_ref()?),
+                            _ => return None,
+                        };
+                        Some((name.as_str(), *stamp, record))
+                    },
+                );
+                let buf = encode_index(entries);
+                trace::mark(|| "encoded the index".into());
+                buf
+            });
+            // Writing the file and building the answer don't depend on each
+            // other.
+            let (saved, issues) = rayon::join(
+                || buf.map(|buf| save_index(store, &index_path, &buf).is_ok()),
+                || Issues::new(into_issues(old_issues)),
+            );
+            stats.rewrote_index = saved == Some(true);
+            trace::mark(|| "built the answer".into());
+            refresh_names(store, &listing);
+            return Ok((issues, stats));
+        }
+        refresh_names(store, &listing);
+        return Ok((Issues::new(into_issues(old_issues)), stats));
+    }
+
+    // Pair each file with its record. The index is written in the order the
+    // folder lists its files, so the same position almost always matches; a
+    // lookup table is built only once something has moved.
+    let mut slots: Vec<Option<Issue>> = Vec::with_capacity(scanned.len());
+    let mut changed: Vec<usize> = Vec::new();
+    let mut matched_names = 0;
+    let mut by_name: Option<HashMap<&str, usize>> = None;
+    for (pos, (name, stamp)) in scanned.iter().enumerate() {
+        let found = if old.get(pos).is_some_and(|o| o.0 == name) {
+            Some(pos)
+        } else {
+            by_name
+                .get_or_insert_with(|| old.iter().enumerate().map(|(i, o)| (o.0, i)).collect())
+                .get(name.as_str())
+                .copied()
+        };
+        if found.is_some() {
+            matched_names += 1;
+        }
+        match found {
+            Some(i) if old[i].1 == *stamp && old_issues[i].is_some() => slots.push(old_issues[i].take()),
+            _ => {
+                changed.push(pos);
+                slots.push(None);
+            }
+        }
+    }
+    let mut stats = LoadStats {
+        from_index: scanned.len() - changed.len(),
+        reread: changed.len(),
+        removed: old.len() - matched_names,
+        rewrote_index: false,
     };
-    for (name, stamp, issue) in reread {
+    trace::mark(|| format!("matched files to records ({} changed)", changed.len()));
+
+    for (pos, issue) in reread(&dir, &scanned, &changed) {
         match issue {
-            Ok(issue) => entries.push((name, stamp, issue)),
-            Err(e) => eprintln!("warning: skipping {e:#}"),
+            Ok(issue) => slots[pos] = Some(issue),
+            Err(e) => {
+                eprintln!("warning: skipping {e:#}");
+                stats.reread -= 1;
+            }
         }
     }
 
-    if stats.reread > 0 || stats.removed > 0 || (!had_index && !entries.is_empty()) {
-        entries.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if !changed.is_empty() || stats.removed > 0 || (!had_index && !scanned.is_empty()) {
+        let entries = scanned
+            .iter()
+            .zip(&slots)
+            .filter_map(|((name, stamp), issue)| Some((name.as_str(), *stamp, Record::Encode(issue.as_ref()?))));
         // A failed write (say, a read-only checkout) only costs speed next time.
-        stats.rewrote_index = write_index(store, &index_path, &entries).is_ok();
+        stats.rewrote_index = save_index(store, &index_path, &encode_index(entries)).is_ok();
+        trace::mark(|| "rewrote the index".into());
     }
 
-    let issues = entries.into_iter().map(|(_, _, issue)| issue).collect();
+    refresh_names(store, &listing);
+    let issues = slots.into_iter().flatten().collect();
     Ok((Issues::new(issues), stats))
 }
 
-/// Drop the body, keeping what list-style commands need.
-fn into_summary(mut issue: Issue) -> Issue {
-    issue.body = String::new();
-    issue.meta.extra = Default::default();
-    issue.summary = true;
-    issue
+/// Drop the files that couldn't be read. When there are none, which is nearly
+/// always, the list is unwrapped in place, without copying any issue.
+fn into_issues(issues: Vec<Option<Issue>>) -> Vec<Issue> {
+    if issues.iter().all(Option::is_some) {
+        issues.into_iter().map(Option::unwrap).collect()
+    } else {
+        issues.into_iter().flatten().collect()
+    }
 }
 
-/// List the folder and stamp every `.md` file, in parallel. Opens no files.
-fn scan(dir: &Path) -> Result<Vec<(String, Stamp)>> {
-    let entries: Vec<fs::DirEntry> = match fs::read_dir(dir) {
-        Ok(read) => read.filter_map(|e| e.ok()).collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut stamped: Vec<(String, Stamp)> = entries
+/// Re-read the files at `changed` positions, in parallel.
+fn reread(dir: &Path, scanned: &[(String, Stamp)], changed: &[usize]) -> Vec<(usize, Result<Issue>)> {
+    let read = || changed.par_iter().map(|&pos| (pos, load_summary(&dir.join(&scanned[pos].0)))).collect();
+    // With a cold file cache, re-reading is mostly waiting on the disk, and a
+    // disk (a cloud volume especially) serves many reads at once far faster
+    // than a few in a row. So a big re-read, like the first command in a fresh
+    // container, gets many more threads than there are cores.
+    if changed.len() < MANY_FILES {
+        return read();
+    }
+    match rayon::ThreadPoolBuilder::new().num_threads(READ_THREADS).build() {
+        Ok(pool) => pool.install(read),
+        Err(_) => read(),
+    }
+}
+
+/// List the folder and stamp every issue file, in the order the folder lists
+/// them. Opens no files.
+fn scan(dir: &Path) -> Result<(Vec<(String, Stamp)>, store::Listing)> {
+    let listing = store::list(dir)?;
+    trace::mark(|| format!("listed {} files", listing.len()));
+    let stamped = (0..listing.len())
         .into_par_iter()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if !name.ends_with(".md") || name.starts_with('.') {
-                return None;
-            }
-            // DirEntry::metadata stats relative to the open folder: no path lookups.
-            let meta = entry.metadata().ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            Some((name, Stamp { size: meta.len(), mtime_ns: nanos(meta.modified().ok()) }))
-        })
+        .with_min_len(512)
+        .filter_map(|i| Some((listing.name(i).to_string(), stamp(&listing, dir, i)?)))
         .collect();
-    stamped.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    Ok(stamped)
+    Ok((stamped, listing))
+}
+
+// ---------------------------------------------------------------- names ----
+//
+// Resolving a partial ID needs every file name, and listing 100,000 files
+// costs about 15 ms. So the names are cached too, in `.cache/names`, with the
+// folder's modified time when they were listed. Adding, removing or renaming
+// a file always changes that time, so while it still matches, the cached
+// names are exactly what a listing would return.
+
+const NAMES_FILE: &str = "names";
+const NAMES_MAGIC: &[u8; 8] = b"LEDGERNM";
+const NAMES_VERSION: u32 = 1;
+const NAMES_HEADER: usize = 8 + 4 + 8;
+
+/// The issues folder's file names, if the cache is still exact.
+pub(crate) fn cached_names(store: &Store) -> Option<store::Listing> {
+    let bytes = fs::read(store.root.join(CACHE_DIR).join(NAMES_FILE)).ok()?;
+    let mtime = names_header(&bytes)?;
+    let now = fs::metadata(store.issues_dir()).ok().and_then(|m| store::mtime_ns(&m))?;
+    if mtime != now {
+        return None;
+    }
+    store::Listing::from_bytes(bytes[NAMES_HEADER..].to_vec())
+}
+
+/// The folder time a names cache was written for.
+fn names_header(bytes: &[u8]) -> Option<u64> {
+    let mut r = Reader { bytes, pos: 0 };
+    if r.take(8)? != NAMES_MAGIC || r.u32()? != NAMES_VERSION {
+        return None;
+    }
+    r.u64()
+}
+
+/// Bring the names cache up to date with a fresh listing, if it isn't already.
+fn refresh_names(store: &Store, listing: &store::Listing) {
+    let Some(mtime) = listing.folder_mtime_ns else { return };
+    // Like a racy index entry: a change in the same clock tick as the listing
+    // might not move the folder's time, so a time this recent proves nothing.
+    if mtime >= nanos(Some(SystemTime::now() - RACY_WINDOW)) {
+        return;
+    }
+    let path = store.root.join(CACHE_DIR).join(NAMES_FILE);
+    let mut header = [0u8; NAMES_HEADER];
+    let current = fs::File::open(&path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        .ok()
+        .and_then(|()| names_header(&header));
+    if current == Some(mtime) {
+        return;
+    }
+    let mut buf = Vec::with_capacity(NAMES_HEADER + listing.as_bytes().len());
+    buf.extend_from_slice(NAMES_MAGIC);
+    buf.extend_from_slice(&NAMES_VERSION.to_le_bytes());
+    buf.extend_from_slice(&mtime.to_le_bytes());
+    buf.extend_from_slice(listing.as_bytes());
+    // Like the index: written whole, then renamed into place.
+    let cache = store.root.join(CACHE_DIR);
+    let tmp = cache.join(format!(".names.tmp-{}", std::process::id()));
+    if fs::create_dir_all(&cache).is_ok() && fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Check one listed file without opening it. `None` if it's gone or isn't a
+/// regular file.
+#[cfg(target_os = "linux")]
+fn stamp(listing: &store::Listing, _dir: &Path, i: usize) -> Option<Stamp> {
+    use std::os::fd::AsRawFd;
+    let folder = listing.folder.as_ref()?.as_raw_fd();
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the name is NUL-terminated, and `st` is only read once fstatat has filled it.
+    let st = unsafe {
+        if libc::fstatat(folder, listing.name_with_nul(i).as_ptr().cast(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+            != 0
+        {
+            return None;
+        }
+        st.assume_init()
+    };
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return None;
+    }
+    let mtime_ns = (st.st_mtime as u64).wrapping_mul(1_000_000_000).wrapping_add(st.st_mtime_nsec as u64);
+    Some(Stamp { size: st.st_size as u64, mtime_ns })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn stamp(listing: &store::Listing, dir: &Path, i: usize) -> Option<Stamp> {
+    let meta = fs::symlink_metadata(dir.join(listing.name(i))).ok()?;
+    meta.is_file().then(|| Stamp { size: meta.len(), mtime_ns: nanos(meta.modified().ok()) })
 }
 
 fn nanos(time: Option<SystemTime>) -> u64 {
@@ -168,34 +369,51 @@ fn nanos(time: Option<SystemTime>) -> u64 {
 
 // ------------------------------------------------------------- writing ----
 
-fn write_index(store: &Store, path: &Path, entries: &[(&str, Stamp, Issue)]) -> Result<()> {
-    let cache = store.root.join(CACHE_DIR);
-    fs::create_dir_all(&cache)?;
-    ensure_ignored(store);
+/// What to store for one file: a record kept from the old index, or an issue
+/// to encode.
+enum Record<'a> {
+    Raw(&'a [u8]),
+    Encode(&'a Issue),
+}
 
+fn encode_index<'a>(entries: impl Iterator<Item = (&'a str, Stamp, Record<'a>)>) -> Vec<u8> {
     let racy_after = nanos(Some(SystemTime::now() - RACY_WINDOW));
-    let mut buf = Vec::with_capacity(entries.len() * 160 + 16);
+    let mut buf = Vec::with_capacity(entries.size_hint().0 * 160 + 16);
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    let count_at = buf.len();
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    let mut count = 0u32;
     // Each record: name, stamp, then the issue, prefixed by the issue's length
     // so a reader can skip to the next record without decoding this one.
-    for (name, stamp, issue) in entries {
+    for (name, stamp, record) in entries {
+        count += 1;
         let size = if stamp.mtime_ns >= racy_after { RACY_SIZE } else { stamp.size };
         put_str(&mut buf, name);
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
         let len_at = buf.len();
         buf.extend_from_slice(&0u32.to_le_bytes());
-        encode(&mut buf, issue);
+        match record {
+            Record::Raw(raw) => buf.extend_from_slice(raw),
+            Record::Encode(issue) => encode(&mut buf, issue),
+        }
         let len = (buf.len() - len_at - 4) as u32;
         buf[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
     }
+    buf[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
+    buf
+}
 
+/// Write the index whole, then rename it into place.
+fn save_index(store: &Store, path: &Path, buf: &[u8]) -> Result<()> {
+    let cache = store.root.join(CACHE_DIR);
+    fs::create_dir_all(&cache)?;
+    ensure_ignored(store);
     let tmp = cache.join(format!(".index.tmp-{}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
-        file.write_all(&buf)?;
+        file.write_all(buf)?;
     }
     fs::rename(&tmp, path)?;
     Ok(())
@@ -255,8 +473,8 @@ fn put_opt(buf: &mut Vec<u8>, s: Option<&str>) {
 // ------------------------------------------------------------- reading ----
 
 /// The quick pass: each record's name, stamp, and undecoded bytes, in file
-/// order (sorted by name). `None` means "no usable index": missing, an older
-/// version, unsorted, or cut short. The caller then re-reads every file.
+/// order. `None` means "no usable index": missing, an older version, or cut
+/// short. The caller then re-reads every file.
 fn records(bytes: &[u8]) -> Option<Vec<(&str, Stamp, &[u8])>> {
     let mut r = Reader { bytes, pos: 0 };
     if r.take(8)? != MAGIC || r.u32()? != VERSION {
@@ -269,9 +487,6 @@ fn records(bytes: &[u8]) -> Option<Vec<(&str, Stamp, &[u8])>> {
         let stamp = Stamp { size: r.u64()?, mtime_ns: r.u64()? };
         let len = r.u32()? as usize;
         let record = r.take(len)?;
-        if out.last().is_some_and(|last| last.0 >= name) {
-            return None;
-        }
         out.push((name, stamp, record));
     }
     (r.pos == bytes.len()).then_some(out)
@@ -453,9 +668,33 @@ mod tests {
         let fresh = store.issues_dir().join(format!("{}.md", fixture::id(3)));
         backdate(&fresh, 0);
         load_with_stats(&store).unwrap();
-        // Written moments ago, so the index can't vouch for it yet.
+        // Written moments ago, so the index can't vouch for it yet. Rewriting
+        // the index wouldn't change that, so it's left alone.
         let (_, stats) = load_with_stats(&store).unwrap();
-        assert_eq!((stats.from_index, stats.reread), (9, 1));
+        assert_eq!((stats.from_index, stats.reread, stats.rewrote_index), (9, 1, false));
+    }
+
+    #[test]
+    fn an_edit_keeps_every_other_record() {
+        let (_dir, store) = project(300);
+        load_with_stats(&store).unwrap();
+        let edited = store.issues_dir().join(format!("{}.md", fixture::id(42)));
+        let text = fs::read_to_string(&edited).unwrap();
+        fs::write(
+            &edited,
+            text.replacen("status: open", "status: closed", 1).replacen("status: in_progress", "status: closed", 1),
+        )
+        .unwrap();
+        backdate(&edited, 1800);
+
+        let (issues, stats) = load_with_stats(&store).unwrap();
+        assert_eq!(stats, LoadStats { from_index: 299, reread: 1, removed: 0, rewrote_index: true });
+        assert_eq!(issues.get(&fixture::id(42)).unwrap().status(), Status::Closed);
+        // The rewritten index, with 299 records copied as they were, still
+        // says exactly what the files say.
+        let (again, stats) = load_with_stats(&store).unwrap();
+        assert_eq!(stats, LoadStats { from_index: 300, ..LoadStats::default() });
+        assert_eq!(summary(&again), summary(&store.load_all_files().unwrap()));
     }
 
     #[test]
@@ -468,6 +707,43 @@ mod tests {
         fs::write(&path, bytes).unwrap();
         let (issues, stats) = load_with_stats(&store).unwrap();
         assert_eq!((issues.list.len(), stats.reread, stats.rewrote_index), (50, 50, true));
+    }
+
+    #[test]
+    fn scan_finds_only_issue_files() {
+        let (_dir, store) = project(3);
+        let issues = store.issues_dir();
+        fs::write(issues.join(".led-temp.md"), "editor swap file").unwrap();
+        fs::write(issues.join("notes.txt"), "not an issue").unwrap();
+        fs::create_dir(issues.join("folder.md")).unwrap();
+        let mut names: Vec<String> = scan(&issues).unwrap().0.into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let mut expected: Vec<String> = (0..3).map(|i| format!("{}.md", fixture::id(i))).collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        let stamp = scan(&issues).unwrap().0[0].1;
+        assert!(stamp.size > 0 && stamp.mtime_ns > 0);
+    }
+
+    #[test]
+    fn cached_names_last_until_the_folder_changes() {
+        let (_dir, store) = project(20);
+        let folder = || fs::File::open(store.issues_dir()).unwrap();
+        // A folder changed moments ago can't vouch for its listing yet.
+        load_with_stats(&store).unwrap();
+        assert!(cached_names(&store).is_none());
+
+        folder().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        load_with_stats(&store).unwrap();
+        let cached: Vec<String> = cached_names(&store).unwrap().names().map(String::from).collect();
+        let listed: Vec<String> = store::list(&store.issues_dir()).unwrap().names().map(String::from).collect();
+        assert_eq!(cached, listed);
+        assert_eq!(cached.len(), 20);
+
+        // Adding a file moves the folder's time, so the cache stops counting.
+        fs::write(store.issues_dir().join("new.md"), "---\nid: new\nstatus: open\n---\n# New\n").unwrap();
+        assert!(cached_names(&store).is_none());
+        assert!(store.resolve("new").is_ok());
     }
 
     #[test]

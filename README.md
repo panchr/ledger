@@ -6,8 +6,8 @@ ledger keeps your issues as plain Markdown files next to your code. There's no
 server, no database, and no account. You read issues in your editor, review
 changes to them in pull requests, and they travel with every clone.
 
-It's the first piece of a bigger goal: an open-source, Linear-style tracker
-that's fast, pleasant to use, and entirely yours.
+Today it's a command-line tool. The [goals](docs/goals.md) and
+[plan](docs/plan.md) describe where it's headed.
 
 ```console
 $ ledger create "Fix crash when saving" --type bug --priority 0 --tags core
@@ -60,8 +60,8 @@ ge9` finds `led-ge9d`.
 | `status <ID> <STATUS>` | Set status directly: `open`, `in_progress`, or `closed`. |
 | `dep <ID> <OTHER>` | Say that `ID` can't be done until `OTHER` is closed. |
 | `undep <ID> <OTHER>` | Remove that dependency. |
-| `dep tree <ID>` | Draw everything an issue depends on. |
-| `dep cycle` | Find dependency loops (exits with an error if there are any). |
+| `dep tree <ID>` | Draw everything an issue depends on. Add `--json` for a nested tree. |
+| `dep cycle` | Find dependency loops (exits with an error if there are any). Add `--json` for a list of loops. |
 | `link <ID> <ID>...` | Mark issues as related. Links always go both ways. |
 | `unlink <ID> <ID>` | Remove a link. |
 | `note <ID> [TEXT]` | Add a timestamped note. Leave out the text to read from stdin. |
@@ -110,8 +110,8 @@ every field.
 
 ### Scripts and agents
 
-- `--json` on `show`, `list`, `ready`, `blocked`, and `closed` prints
-  structured output.
+- `--json` on `show`, `list`, `ready`, `blocked`, `closed`, `dep tree`,
+  `dep cycle`, and `import` prints structured output.
 - `ledger create --quiet` prints only the new ID:
   `id=$(ledger create "Title" -q)`.
 - Colors and summary lines only appear in a terminal. Piped output is plain,
@@ -162,8 +162,8 @@ Reproduced on macOS.
 
 ### Coming from `tk`
 
-ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket) and
-uses the same file format, so moving over is one command:
+ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket) and,
+for now, uses the same file format, so moving over is one command:
 
 ```sh
 mkdir -p .ledger && git mv .tickets .ledger/issues
@@ -178,23 +178,28 @@ ledger is built to stay quick on big projects:
   size and modified time and re-reads only the ones that changed, so hand
   edits and `git pull` always show up. The index is ignored by git and safe to
   delete. The first command in a fresh clone builds it.
-- **Parallel everything.** Checking, reading and decoding all run on every
-  core.
+- **Parallel everything.** Checking, reading, decoding, filtering, sorting
+  and formatting all run on every core.
 - **A fast frontmatter parser**, with the full YAML parser as a fallback for
   anything unusual.
 
 Measured on a 4-core cloud VM with 100,000 generated issues (162 MB, from
-one-line tasks to 118 KB pasted logs), median of 10 runs:
+one-line tasks to 118 KB pasted logs), warm file cache unless noted, median of
+at least 10 runs:
 
 | Command | Time |
 | --- | --- |
-| `ledger show --raw <ID>` | 3 ms |
-| `ledger start <ID>` | 4 ms |
-| `ledger ready` | 143 ms |
-| `ledger list --all` (all 100k rows) | 195 ms |
-| `ledger ready`, first run in a fresh clone (builds the index) | 366 ms |
+| `ledger show --raw <ID>` | 2 ms |
+| `ledger start <ID>` | 3 ms |
+| `ledger show <ID>` (with what it blocks and its sub-issues) | 67 ms |
+| `ledger ready` | 71 ms |
+| `ledger ready`, just after a save | 85 ms |
+| `ledger list --all` (all 100k rows) | 97 ms |
+| `ledger ready`, first run in a fresh clone (builds the index) | 250 ms |
+| The same first run, with nothing in the file cache | about 1 s |
 
-Set `LEDGER_NO_INDEX=1` to skip the index and read every file.
+Set `LEDGER_NO_INDEX=1` to skip the index and read every file, and
+`LEDGER_TRACE=1` to see how long each step of a command takes.
 
 ### Running the benchmarks
 
@@ -216,6 +221,16 @@ cd /tmp/big && ledger ready
 
 The generator is deterministic: the same `--count` and `--seed` always produce
 the same files, so numbers are comparable across commits.
+
+## Design
+
+| Document | What's in it |
+| --- | --- |
+| [Goals](docs/goals.md) | What ledger is for, what it optimizes for, and the performance targets. |
+| [Plan](docs/plan.md) | The order we'll build things in. |
+| [Data model](docs/design/data-model.md) | The records, how they're stored on disk, and why. |
+| [Queries and performance](docs/design/performance.md) | The workflows agents run, and how the design keeps them fast. |
+| [Bulk import](docs/design/bulk-import.md) | Creating a whole plan of issues from one YAML file. |
 
 ## Contributing
 

@@ -556,6 +556,7 @@ dependencies = [
  "fastrand",
  "hashbrown",
  "jiff",
+ "libc",
  "mimalloc",
  "predicates",
  "rayon",
