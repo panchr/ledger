@@ -1,10 +1,13 @@
 name: Release
 
 # Push a tag like v0.2.0 to publish a release. Running it by hand from the
-# Actions tab only builds the binaries, which is a handy dry run.
+# Actions tab, or a pull request that changes how ledger is built, only builds
+# the binaries, which is a handy dry run.
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml", "Cargo.toml", "Cargo.lock"]
   workflow_dispatch:
 
 env:
