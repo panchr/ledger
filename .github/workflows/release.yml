@@ -37,7 +37,8 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name="ledger-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          # On a pull request the ref is "13/merge", which can't be a file name.
+          name="ledger-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
           mkdir -p dist
           cd target/${{ matrix.target }}/release
           if [[ "${{ matrix.target }}" == *windows* ]]; then
