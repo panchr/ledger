@@ -22,11 +22,39 @@ led-isxl  ○ Open         P2 Medium  Write the README       #docs
 
 ## Install
 
-From source, with a recent [Rust toolchain](https://rustup.rs):
+With [Homebrew](https://brew.sh) (macOS and Linux):
+
+```sh
+brew tap panchr/ledger https://github.com/panchr/ledger
+brew install panchr/ledger/ledger
+```
+
+With [mise](https://mise.jdx.dev), which downloads the prebuilt binary for
+your machine from the latest GitHub release:
+
+```sh
+mise use -g github:panchr/ledger
+```
+
+Or download a binary from the
+[releases page](https://github.com/panchr/ledger/releases) (Linux, macOS, and
+Windows), or build from source with a recent
+[Rust toolchain](https://rustup.rs):
 
 ```sh
 cargo install --git https://github.com/panchr/ledger
 ```
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, merge it, then push a matching tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release workflow builds the binaries, publishes the release, and commits
+the updated Homebrew formula (`Formula/ledger.rb`) to `main`.
 
 ## A five-minute tour
 
