@@ -1,0 +1,1141 @@
+//! Keeping a project's issues in S3, or in any service that speaks the S3 API
+//! and supports conditional writes.
+//!
+//! # In the bucket
+//!
+//! Under the configured prefix:
+//!
+//! ```text
+//! issues/<id>.md   One object per issue, in the same format as .ledger/issues.
+//!                  These are the source of truth.
+//! log/<seq>        One small object per save, naming the issues it changed,
+//!                  one `<id> <etag>` line each. Numbered from 1, 20 digits wide.
+//! head             A recent log number, so a fresh copy can skip most of the log.
+//! checks/<random>  A scratch object for checking the service; normally deleted.
+//! ```
+//!
+//! An empty issue object is a tombstone: the ID is taken, but there's no issue.
+//! Nothing is ever deleted, so an ID is never handed out twice.
+//!
+//! # On this machine
+//!
+//! `.ledger/.cache/remote/` holds a copy of every issue, which commands read
+//! exactly as they read `.ledger/issues` in a local project (so the index,
+//! partial IDs and everything else work unchanged), plus what's needed to keep
+//! it current:
+//!
+//! ```text
+//! issues/<id>.md   The copies.
+//! etags            Which version (ETag) of each issue its copy is.
+//! state            Where the copy came from, how far through the log it's read,
+//!                  and when it last listed every issue.
+//! pending          Saves that may not be in the log yet (normally absent).
+//! lock             Held while anything here changes.
+//! ```
+//!
+//! # Staying current
+//!
+//! Every command starts by listing the log after the last entry it read: one
+//! request, which comes back empty when nothing changed. Each new entry names
+//! issues to fetch, and each is fetched with `If-None-Match` on the copy's
+//! ETag, so an unchanged issue costs no download.
+//!
+//! The log is only a hint about what to fetch. Every ten minutes, or when the
+//! log can't be trusted, ledger lists every issue object instead and fetches
+//! whatever differs from its copy. That catches anything the log missed: an
+//! object edited by hand in the bucket, or a save whose log entry was never
+//! written because the machine died in between.
+//!
+//! # Saving
+//!
+//! Every save is a compare-and-set on one object: `If-Match` with the ETag of
+//! the version the change was made to, or `If-None-Match: *` for a new issue.
+//! If someone else saved first (412), the caller fetches their version, makes
+//! its change again on top, and retries (see `Store::update`). Relationships
+//! are stored on one side only (a child names its parent, an issue names what
+//! it depends on and what it links to), so no change ever has to touch two
+//! objects at once to stay consistent.
+//!
+//! After a save lands, ledger appends a log entry. Log numbers are taken with
+//! `If-None-Match: *`, so two clients can never take the same one, and a
+//! number is only tried once the one before it exists, so the log has no
+//! holes. A reader that finds a hole stops just before it, and if the hole is
+//! still there a minute later, lists everything instead.
+//!
+//! # Why a log and not one manifest object
+//!
+//! A single object listing every issue's ETag would have to be rewritten, in
+//! full, by every save, and every concurrent save would conflict on it. Log
+//! entries are a few bytes each and never conflict except on the number.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use jiff::Timestamp;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, S3Url};
+use crate::issue::Issue;
+use crate::s3::{self, Client, Condition, Get, Put};
+use crate::trace;
+
+/// How often to list every issue, as a check on the log.
+const LIST_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How long a hole in the log may stay before it's treated as permanent.
+const HOLE_PATIENCE: Duration = Duration::from_secs(60);
+/// A pending save older than this is announced by whichever command comes
+/// next. Until then, the command that made it is assumed to still be working
+/// on it. Longer than the slowest a save can take with every retry.
+const PENDING_PATIENCE: Duration = Duration::from_secs(5 * 60);
+/// Update the `head` hint every this many log entries.
+const HEAD_EVERY: u64 = 256;
+/// A listing returns at most this many keys a request.
+const LIST_PAGE: usize = 1000;
+/// Most requests at once.
+const MAX_THREADS: usize = 32;
+
+const MARKDOWN: &str = "text/markdown; charset=utf-8";
+const TEXT: &str = "text/plain; charset=utf-8";
+
+/// What a sync did, for `ledger sync`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Synced {
+    pub fetched: usize,
+    pub removed: usize,
+    pub listed_everything: bool,
+}
+
+/// How a save went.
+#[derive(Debug)]
+pub enum Saved {
+    Done,
+    /// Someone else saved first. Here's what's there now.
+    Changed {
+        text: String,
+        etag: String,
+    },
+    /// The issue is gone, or (for a new one) the ID belongs to a deleted issue.
+    Gone,
+}
+
+/// What `reserve` got.
+#[derive(Debug, Default)]
+pub struct Reserved {
+    /// IDs now reserved, with the ETag of each reservation.
+    pub reserved: Vec<(String, String)>,
+    /// IDs someone else already has.
+    pub taken: Vec<String>,
+}
+
+/// What `upload` did with each issue.
+#[derive(Debug, Default)]
+pub struct Uploaded {
+    pub copied: Vec<String>,
+    /// Already in the store, exactly the same.
+    pub already: Vec<String>,
+    /// Already in the store, but different. Left alone.
+    pub clashed: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    /// What this copy is a copy of. If the config changes, start over.
+    source: String,
+    /// The service was checked for conditional writes.
+    checked: bool,
+    /// The last log entry read.
+    seq: u64,
+    /// When every issue was last listed (Unix seconds), or 0 for never.
+    listed_at: i64,
+    /// When the copy was last brought up to date (Unix seconds).
+    #[serde(default)]
+    synced_at: i64,
+}
+
+/// One save to record locally and announce.
+struct Written<'a> {
+    id: &'a str,
+    etag: &'a str,
+    text: &'a str,
+    /// Versions of the issue this save saw before it landed (see `after_save`).
+    seen: &'a [String],
+}
+
+/// Proof that this process holds the lock on the local copy. Released when
+/// dropped.
+struct Held(#[allow(dead_code)] fs::File);
+
+pub struct Remote {
+    client: Client,
+    url: S3Url,
+    /// The store URL and endpoint, as written to `state`.
+    source: String,
+    /// For messages: the endpoint's host.
+    host: String,
+    /// `.ledger/.cache/remote`.
+    dir: PathBuf,
+    /// The `.ledger` folder.
+    root: PathBuf,
+    /// The ETag of each issue as it was loaded, so a save can tell whether
+    /// someone else changed it since.
+    loaded: Mutex<HashMap<String, String>>,
+}
+
+impl Remote {
+    /// Set up a connection from a project's config. Sends nothing yet.
+    pub fn connect(root: &Path, config: &Config) -> Result<Remote> {
+        Remote::connect_with(root, config, s3::Credentials::find(config.profile.as_deref())?)
+    }
+
+    fn connect_with(root: &Path, config: &Config, credentials: s3::Credentials) -> Result<Remote> {
+        let store = config.store.as_deref().ok_or_else(|| anyhow!("no store is configured"))?;
+        let url = S3Url::parse(store)?;
+        let region = config
+            .region
+            .clone()
+            .or_else(|| s3::region_from_environment(config.profile.as_deref()))
+            .unwrap_or_else(|| "us-east-1".into());
+        let endpoint = match &config.endpoint {
+            Some(endpoint) => s3::Endpoint::parse(endpoint, config.path_style)?,
+            None => {
+                let mut aws = s3::Endpoint::aws(&region, &url.bucket);
+                aws.path_style = config.path_style.unwrap_or(aws.path_style);
+                aws
+            }
+        };
+        let source = format!("{url} via {}://{}", endpoint.scheme, endpoint.host);
+        let host = endpoint.host.clone();
+        Ok(Remote {
+            client: Client::new(endpoint, &url.bucket, &region, credentials),
+            url,
+            source,
+            host,
+            dir: root.join(".cache").join("remote"),
+            root: root.to_path_buf(),
+            loaded: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The store, as `s3://bucket/prefix`.
+    pub fn url(&self) -> String {
+        self.url.to_string()
+    }
+
+    /// Where the local copies of the issues are.
+    pub fn issues_dir(&self) -> PathBuf {
+        self.dir.join("issues")
+    }
+
+    // ------------------------------------------------------------ sync ----
+
+    /// Bring the local copy up to date: read the log, or with `full` (or when
+    /// it's due), list every issue.
+    pub fn sync(&self, full: bool) -> Result<Synced> {
+        let held = self.lock(true)?;
+        let mut state = self.read_state();
+        if state.source != self.source {
+            // A new store, or a different one: whatever is here belongs to
+            // something else.
+            self.forget_everything(&held)?;
+            state = State { source: self.source.clone(), ..State::default() };
+        }
+        if !state.checked {
+            self.check_conditional_writes()
+                .with_context(|| format!("couldn't check that {} supports conditional writes", self.host))?;
+            state.checked = true;
+            self.write_state(&held, &state)?;
+            trace::mark(|| "checked for conditional writes".into());
+        }
+        self.flush_pending(&held, &state)?;
+        let due = Timestamp::now().as_second() - state.listed_at >= LIST_EVERY.as_secs() as i64;
+        let synced = if full || state.listed_at == 0 || due {
+            self.list_everything(&held, &mut state)?
+        } else {
+            match self.read_log(&held, &mut state)? {
+                Some(synced) => synced,
+                None => self.list_everything(&held, &mut state)?,
+            }
+        };
+        state.synced_at = Timestamp::now().as_second();
+        self.write_state(&held, &state)?;
+        trace::mark(|| format!("synced ({} fetched, {} removed)", synced.fetched, synced.removed));
+        Ok(synced)
+    }
+
+    /// Has this machine ever finished a full copy of the store?
+    pub fn has_copy(&self) -> bool {
+        let state = self.read_state();
+        state.source == self.source && state.listed_at > 0
+    }
+
+    /// When the copy was last brought up to date, for messages.
+    pub fn last_synced(&self) -> Option<Timestamp> {
+        let state = self.read_state();
+        (state.synced_at > 0).then(|| Timestamp::from_second(state.synced_at).ok()).flatten()
+    }
+
+    /// Read the log from where this copy left off, and fetch what it names.
+    /// `None` means the log has a hole that isn't going to fill, so the
+    /// caller should list everything instead.
+    fn read_log(&self, held: &Held, state: &mut State) -> Result<Option<Synced>> {
+        let (entries, date) = self.list_log_after(state.seq)?;
+        trace::mark(|| format!("listed the log ({} new entries)", entries.len()));
+        let mut usable = Vec::new();
+        let mut expected = state.seq + 1;
+        for entry in &entries {
+            if entry.seq < expected {
+                continue;
+            }
+            if entry.seq > expected {
+                // Entry `expected` isn't there, but a later one is. Either it's
+                // still on its way, or the client writing it gave up.
+                let waited = match (date, entry.last_modified) {
+                    (Some(now), Some(then)) => now.as_second() - then.as_second(),
+                    _ => 0,
+                };
+                if usable.is_empty() && waited > HOLE_PATIENCE.as_secs() as i64 {
+                    return Ok(None);
+                }
+                break;
+            }
+            usable.push(entry.seq);
+            expected += 1;
+        }
+        let Some(&last) = usable.last() else {
+            return Ok(Some(Synced::default()));
+        };
+        let bodies = in_parallel(&usable, |&seq| self.client.get(&self.log_key(seq), None));
+        let mut wanted = Vec::new();
+        for body in bodies {
+            if let Get::Found(object) = body? {
+                wanted.extend(parse_entry(&object.body));
+            }
+        }
+        let synced = self.refresh(held, wanted)?;
+        state.seq = last;
+        Ok(Some(synced))
+    }
+
+    /// Fetch the named issues where the copy isn't already the named version.
+    fn refresh(&self, _held: &Held, wanted: Vec<(String, Option<String>)>) -> Result<Synced> {
+        let mut etags = self.read_etags();
+        // Each issue once; a version named by a later entry wins.
+        let mut by_id: HashMap<String, Option<String>> = HashMap::new();
+        for (id, etag) in wanted {
+            by_id.insert(id, etag);
+        }
+        let dir = self.issues_dir();
+        let todo: Vec<(String, Option<String>)> = by_id
+            .into_iter()
+            .filter_map(|(id, named)| {
+                let have = etags.get(&id).filter(|_| dir.join(format!("{id}.md")).is_file()).cloned();
+                match (&named, &have) {
+                    (Some(named), Some(have)) if named == have => None,
+                    _ => Some((id, have)),
+                }
+            })
+            .collect();
+        let results =
+            in_parallel(&todo, |(id, have)| (id.clone(), self.client.get(&self.issue_key(id), have.as_deref())));
+        self.apply(&mut etags, results)
+    }
+
+    /// Write fetched issues into the copy, then record their versions.
+    fn apply(&self, etags: &mut HashMap<String, String>, results: Vec<(String, Result<Get>)>) -> Result<Synced> {
+        let mut synced = Synced::default();
+        let mut first_error = None;
+        let mut changed = false;
+        for (id, result) in results {
+            match result {
+                Ok(Get::Found(object)) if object.body.is_empty() => {
+                    self.remove_copy(&id)?;
+                    changed |= etags.remove(&id).is_some();
+                    synced.removed += 1;
+                }
+                Ok(Get::Found(object)) => {
+                    // The copy goes first: if this stops halfway, the etags
+                    // file names an older version than the copy holds, which
+                    // only costs a needless retry on the next save.
+                    self.write_copy(&id, &object.body, object.last_modified)?;
+                    etags.insert(id, object.etag);
+                    changed = true;
+                    synced.fetched += 1;
+                }
+                Ok(Get::NotModified) => {}
+                Ok(Get::NotFound) => {
+                    self.remove_copy(&id)?;
+                    changed |= etags.remove(&id).is_some();
+                    synced.removed += 1;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        if changed {
+            self.write_etags(etags)?;
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(synced),
+        }
+    }
+
+    /// List every issue in the store, and make the copy match.
+    fn list_everything(&self, _held: &Held, state: &mut State) -> Result<Synced> {
+        // Find the end of the log first. Anything saved after this point gets
+        // a later entry, which the next sync reads.
+        let end = self.find_log_end(state.seq)?;
+        let mut etags = self.read_etags();
+        let listed = self.list_issues(&etags)?;
+        trace::mark(|| format!("listed {} issue objects", listed.len()));
+        let on_disk: HashSet<String> = crate::store::list(&self.issues_dir())
+            .map(|l| l.names().filter_map(|n| n.strip_suffix(".md")).map(String::from).collect())
+            .unwrap_or_default();
+
+        let mut seen = HashSet::with_capacity(listed.len());
+        let mut fetch = Vec::new();
+        let mut results = Vec::new();
+        for object in &listed {
+            let Some(id) = self.id_from_key(&object.key) else { continue };
+            seen.insert(id.to_string());
+            if object.size == 0 {
+                // A deleted issue, or an ID being reserved.
+                if on_disk.contains(id) || etags.contains_key(id) {
+                    results.push((id.to_string(), Ok(Get::NotFound)));
+                }
+            } else if etags.get(id) != Some(&object.etag) || !on_disk.contains(id) {
+                fetch.push(id.to_string());
+            }
+        }
+        // Copies of issues that aren't in the store at all any more.
+        for id in on_disk.iter().chain(etags.keys()) {
+            if !seen.contains(id) {
+                results.push((id.clone(), Ok(Get::NotFound)));
+            }
+        }
+        results.dedup_by(|a, b| a.0 == b.0);
+        results.extend(in_parallel(&fetch, |id| (id.clone(), self.client.get(&self.issue_key(id), None))));
+        let mut synced = self.apply(&mut etags, results)?;
+        synced.listed_everything = true;
+        state.seq = end;
+        state.listed_at = Timestamp::now().as_second();
+        Ok(synced)
+    }
+
+    /// Every issue object, in key order.
+    fn list_issues(&self, known: &HashMap<String, String>) -> Result<Vec<s3::Listed>> {
+        let prefix = format!("{}issues/", self.url.prefix);
+        // A listing returns 1,000 keys a request, so 100,000 issues would be
+        // 100 requests in a row. Instead, split the keys at every thousandth
+        // issue already known and list the pieces at once. Each piece covers
+        // the keys after its start, up to and including its end, so together
+        // they cover everything, new keys included.
+        let mut ids: Vec<&str> = known.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        let bounds: Vec<String> = ids.iter().step_by(LIST_PAGE).skip(1).map(|id| self.issue_key(id)).collect();
+        let mut ranges: Vec<(Option<&str>, Option<&str>)> = Vec::with_capacity(bounds.len() + 1);
+        let mut start = None;
+        for bound in &bounds {
+            ranges.push((start, Some(bound.as_str())));
+            start = Some(bound.as_str());
+        }
+        ranges.push((start, None));
+        let pieces = in_parallel(&ranges, |&(after, until)| self.list_range(&prefix, after, until));
+        let mut all = Vec::new();
+        for piece in pieces {
+            all.extend(piece?);
+        }
+        Ok(all)
+    }
+
+    /// The objects under `prefix` after `after`, up to and including `until`.
+    fn list_range(&self, prefix: &str, after: Option<&str>, until: Option<&str>) -> Result<Vec<s3::Listed>> {
+        let mut out = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let page = self.client.list(prefix, if next.is_none() { after } else { None }, next.as_deref())?;
+            let mut done = page.next.is_none();
+            for object in page.objects {
+                if until.is_some_and(|until| object.key.as_str() > until) {
+                    done = true;
+                    break;
+                }
+                out.push(object);
+            }
+            if done {
+                return Ok(out);
+            }
+            next = page.next;
+        }
+    }
+
+    /// The last entry in the log, looking from `from` onwards.
+    fn find_log_end(&self, from: u64) -> Result<u64> {
+        let mut start = from;
+        if start == 0 {
+            // A fresh copy: start at the hint rather than reading a long log
+            // from the beginning, as long as the entry it names exists.
+            if let Get::Found(object) = self.client.get(&self.head_key(), None)?
+                && let Some(hint) = std::str::from_utf8(&object.body).ok().and_then(|t| t.trim().parse::<u64>().ok())
+                && hint > 0
+                && matches!(self.client.get(&self.log_key(hint), None)?, Get::Found(_))
+            {
+                start = hint;
+            }
+        }
+        let (entries, _) = self.list_log_after(start)?;
+        Ok(entries.last().map_or(start, |e| e.seq.max(start)))
+    }
+
+    /// Every log entry after `seq`, and the service's clock.
+    fn list_log_after(&self, seq: u64) -> Result<(Vec<LogEntry>, Option<Timestamp>)> {
+        let prefix = format!("{}log/", self.url.prefix);
+        let after = (seq > 0).then(|| self.log_key(seq));
+        let mut entries = Vec::new();
+        let mut next: Option<String> = None;
+        let mut date = None;
+        loop {
+            let page =
+                self.client.list(&prefix, if next.is_none() { after.as_deref() } else { None }, next.as_deref())?;
+            date = date.or(page.date);
+            for object in page.objects {
+                let Some(seq) = object.key.strip_prefix(&prefix).filter(|n| n.len() == 20).and_then(|n| n.parse().ok())
+                else {
+                    continue;
+                };
+                entries.push(LogEntry { seq, last_modified: object.last_modified });
+            }
+            match page.next {
+                Some(token) => next = Some(token),
+                None => return Ok((entries, date)),
+            }
+        }
+    }
+
+    /// Make sure the service really honours `If-None-Match` and `If-Match`.
+    /// Some that speak the S3 API accept the headers and ignore them, which
+    /// would quietly let one person's save overwrite another's.
+    fn check_conditional_writes(&self) -> Result<()> {
+        let key = format!("{}checks/{:016x}", self.url.prefix, fastrand::u64(..));
+        let first = match self.client.put(&key, b"checking conditional writes", Condition::Create, TEXT)? {
+            Put::Done(etag) => etag,
+            Put::PreconditionFailed => bail!("a check object at {key} already exists, which shouldn't happen"),
+        };
+        let ignored = |header: &str| {
+            anyhow!(
+                "{} ignored {header} on a write, so ledger can't stop two people's saves from overwriting each other\n\
+                 hint: ledger needs a service that supports conditional writes (If-Match and If-None-Match), \
+                 such as AWS S3, Cloudflare R2 or MinIO",
+                self.host
+            )
+        };
+        let result = (|| {
+            if let Put::Done(_) = self.client.put(&key, b"second", Condition::Create, TEXT)? {
+                return Err(ignored("If-None-Match"));
+            }
+            let wrong = "0123456789abcdef0123456789abcdef";
+            if let Put::Done(_) = self.client.put(&key, b"third", Condition::Match(wrong), TEXT)? {
+                return Err(ignored("If-Match"));
+            }
+            if let Put::PreconditionFailed = self.client.put(&key, b"fourth", Condition::Match(&first), TEXT)? {
+                bail!(
+                    "{} turned down a write whose If-Match named the current version, so ledger couldn't save anything",
+                    self.host
+                );
+            }
+            Ok(())
+        })();
+        // Best effort: a leftover check object is harmless.
+        let _ = self.client.delete(&key);
+        result
+    }
+
+    // ------------------------------------------------------------ save ----
+
+    /// Load the local copy of an issue, remembering which version it is.
+    pub fn load(&self, path: &Path) -> Result<Issue> {
+        // Under the lock, so the copy and its ETag are read as a pair.
+        let _held = self.lock(false)?;
+        let issue = crate::store::load_file(path)?;
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if let Some(etag) = self.read_etags().remove(stem) {
+            self.loaded.lock().unwrap().insert(issue.id().to_string(), etag);
+        }
+        Ok(issue)
+    }
+
+    /// The version of an issue as it was loaded, if it was.
+    pub fn loaded_version(&self, id: &str) -> Option<String> {
+        self.loaded.lock().unwrap().get(id).cloned()
+    }
+
+    /// Save one issue, if it's still at version `base` (or, with no base,
+    /// if there's no issue with its ID yet). `seen` lists every version of
+    /// the issue the caller has seen, `base` included.
+    pub fn put_issue(&self, id: &str, text: &str, base: Option<&str>, seen: &[String]) -> Result<Saved> {
+        self.add_pending(&[id])?;
+        let key = self.issue_key(id);
+        let condition = match base {
+            Some(etag) => Condition::Match(etag),
+            None => Condition::Create,
+        };
+        let etag = match self.client.put(&key, text.as_bytes(), condition, MARKDOWN)? {
+            Put::Done(etag) => etag,
+            Put::PreconditionFailed => match self.client.get(&key, None)? {
+                // Exactly what we meant to write: our own save, whose answer
+                // was lost and whose retry then failed against itself. Or
+                // someone else made the very same change. Either way, done.
+                Get::Found(object) if object.body == text.as_bytes() => object.etag,
+                Get::Found(object) if !object.body.is_empty() => {
+                    let text = String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
+                    self.loaded.lock().unwrap().insert(id.to_string(), object.etag.clone());
+                    return Ok(Saved::Changed { text, etag: object.etag });
+                }
+                _ => {
+                    self.drop_pending(&[id])?;
+                    return Ok(Saved::Gone);
+                }
+            },
+        };
+        self.loaded.lock().unwrap().insert(id.to_string(), etag.clone());
+        self.after_save(&[Written { id, etag: &etag, text, seen }])?;
+        Ok(Saved::Done)
+    }
+
+    /// The caller gave up on saving `id` (nothing left to change).
+    pub fn abandon(&self, id: &str) -> Result<()> {
+        self.drop_pending(&[id])
+    }
+
+    /// Reserve IDs for new issues by writing an empty object (a tombstone) at
+    /// each, so no one else can take them.
+    pub fn reserve(&self, ids: &[String]) -> Result<Reserved> {
+        let results =
+            in_parallel(ids, |id| (id.clone(), self.client.put(&self.issue_key(id), b"", Condition::Create, MARKDOWN)));
+        let mut reserved = Vec::new();
+        let mut taken = Vec::new();
+        for (id, result) in results {
+            match result? {
+                Put::Done(etag) => reserved.push((id, etag)),
+                Put::PreconditionFailed => taken.push(id),
+            }
+        }
+        Ok(Reserved { reserved, taken })
+    }
+
+    /// Fill in reserved IDs: `(id, text, the reservation's etag)` each. Every
+    /// issue is written before any is announced, in one log entry.
+    pub fn fill(&self, items: &[(String, String, String)]) -> Result<()> {
+        let ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
+        self.add_pending(&ids)?;
+        let results = in_parallel(items, |(id, text, reservation)| {
+            let key = self.issue_key(id);
+            let etag = match self.client.put(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN)? {
+                Put::Done(etag) => etag,
+                Put::PreconditionFailed => match self.client.get(&key, None)? {
+                    Get::Found(object) if object.body == text.as_bytes() => object.etag,
+                    _ => bail!("{id} changed while it was being created, so it wasn't written"),
+                },
+            };
+            Ok(etag)
+        });
+        let mut etags = Vec::with_capacity(items.len());
+        for result in results {
+            etags.push(result?);
+        }
+        let written: Vec<Written> =
+            items.iter().zip(&etags).map(|((id, text, _), etag)| Written { id, etag, text, seen: &[] }).collect();
+        self.after_save(&written)
+    }
+
+    /// Copy issues into the store, each only if its ID is free.
+    pub fn upload(&self, items: &[(String, String)]) -> Result<Uploaded> {
+        let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        self.add_pending(&ids)?;
+        let results = in_parallel(items, |(id, text)| -> Result<Result<String, bool>> {
+            let key = self.issue_key(id);
+            Ok(match self.client.put(&key, text.as_bytes(), Condition::Create, MARKDOWN)? {
+                Put::Done(etag) => Ok(etag),
+                Put::PreconditionFailed => match self.client.get(&key, None)? {
+                    Get::Found(object) => Err(object.body == text.as_bytes()),
+                    _ => Err(false),
+                },
+            })
+        });
+        let mut outcome = Uploaded::default();
+        let mut etags = Vec::new();
+        for ((id, text), result) in items.iter().zip(results) {
+            match result? {
+                Ok(etag) => {
+                    outcome.copied.push(id.clone());
+                    etags.push((id, text, etag));
+                }
+                Err(true) => outcome.already.push(id.clone()),
+                Err(false) => outcome.clashed.push(id.clone()),
+            }
+        }
+        let written: Vec<Written> =
+            etags.iter().map(|(id, text, etag)| Written { id, etag, text, seen: &[] }).collect();
+        self.after_save(&written)?;
+        let skipped: Vec<&str> = outcome.already.iter().chain(&outcome.clashed).map(String::as_str).collect();
+        self.drop_pending(&skipped)?;
+        Ok(outcome)
+    }
+
+    /// After saves land: update the local copy, then add a log entry so other
+    /// copies fetch them.
+    fn after_save(&self, written: &[Written]) -> Result<()> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        {
+            let held = self.lock(true)?;
+            let mut etags = self.read_etags();
+            for w in written {
+                // The copy only ever moves forward. If it already holds a
+                // version this save never saw, another command on this
+                // machine fetched it after this save landed, so it's this
+                // save or newer, and it stays.
+                let current = etags.get(w.id);
+                if current.is_none_or(|c| w.seen.contains(c)) {
+                    self.write_copy(w.id, w.text.as_bytes(), None)?;
+                    etags.insert(w.id.to_string(), w.etag.to_string());
+                }
+            }
+            self.write_etags(&etags)?;
+            drop(held);
+        }
+        let lines: String = written.iter().map(|w| format!("{} {}\n", w.id, w.etag)).collect();
+        let ids: Vec<&str> = written.iter().map(|w| w.id).collect();
+        match self.append_log(&lines, self.read_state().seq) {
+            Ok(_) => self.drop_pending(&ids)?,
+            Err(e) => eprintln!(
+                "warning: saved, but couldn't add the change to the log ({e:#}), so other copies may take a few \
+                 minutes to see it"
+            ),
+        }
+        Ok(())
+    }
+
+    /// Add an entry to the log, at the first free number after `after`.
+    fn append_log(&self, lines: &str, after: u64) -> Result<u64> {
+        let mut seq = after + 1;
+        for attempt in 1..=64 {
+            match self.client.put(&self.log_key(seq), lines.as_bytes(), Condition::Create, TEXT)? {
+                Put::Done(_) => {
+                    if seq.is_multiple_of(HEAD_EVERY) {
+                        // Only a hint, so it doesn't matter if this fails or
+                        // races with another.
+                        let _ = self.client.put(&self.head_key(), seq.to_string().as_bytes(), Condition::Any, TEXT);
+                    }
+                    return Ok(seq);
+                }
+                Put::PreconditionFailed => {
+                    // Taken. After a few in a row, jump to the end of the log
+                    // rather than walking it one number at a time.
+                    seq = if attempt % 3 == 0 {
+                        self.list_log_after(seq)?.0.last().map_or(seq, |e| e.seq.max(seq)) + 1
+                    } else {
+                        seq + 1
+                    };
+                }
+            }
+        }
+        bail!("the log kept growing faster than ledger could add to it")
+    }
+
+    // ----------------------------------------------------- local state ----
+
+    /// Take the lock on the local copy: shared to read a consistent copy,
+    /// exclusive to change it. Blocks until it's free.
+    fn lock(&self, exclusive: bool) -> Result<Held> {
+        fs::create_dir_all(&self.dir).with_context(|| format!("couldn't create {}", self.dir.display()))?;
+        crate::index::ensure_ignored(&self.root);
+        let path = self.dir.join("lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("couldn't open {}", path.display()))?;
+        if exclusive { file.lock() } else { file.lock_shared() }
+            .with_context(|| format!("couldn't lock {}", path.display()))?;
+        Ok(Held(file))
+    }
+
+    fn read_state(&self) -> State {
+        fs::read(self.dir.join("state")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn write_state(&self, _held: &Held, state: &State) -> Result<()> {
+        write_atomic(&self.dir.join("state"), &serde_json::to_vec_pretty(state)?)
+    }
+
+    /// Each copied issue's ETag. Missing or unreadable means none.
+    fn read_etags(&self) -> HashMap<String, String> {
+        let text = fs::read_to_string(self.dir.join("etags")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(id, etag)| (id.to_string(), etag.to_string()))
+            .collect()
+    }
+
+    fn write_etags(&self, etags: &HashMap<String, String>) -> Result<()> {
+        let mut lines: Vec<(&String, &String)> = etags.iter().collect();
+        lines.sort_unstable();
+        let mut text = String::with_capacity(lines.len() * 48);
+        for (id, etag) in lines {
+            text.push_str(id);
+            text.push(' ');
+            text.push_str(etag);
+            text.push('\n');
+        }
+        write_atomic(&self.dir.join("etags"), text.as_bytes())
+    }
+
+    /// Pending saves: `(id, pid, unix seconds)` each.
+    fn read_pending(&self) -> Vec<(String, u32, i64)> {
+        let text = fs::read_to_string(self.dir.join("pending")).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let mut parts = line.split(' ');
+                Some((parts.next()?.to_string(), parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+            })
+            .collect()
+    }
+
+    fn write_pending(&self, pending: &[(String, u32, i64)]) -> Result<()> {
+        let path = self.dir.join("pending");
+        if pending.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => Ok(()),
+            };
+        }
+        let text: String = pending.iter().map(|(id, pid, at)| format!("{id} {pid} {at}\n")).collect();
+        write_atomic(&path, text.as_bytes())
+    }
+
+    /// Note that saves to `ids` are starting, before anything is sent. If this
+    /// process dies between the save and its log entry, a later command
+    /// writes the entry instead.
+    fn add_pending(&self, ids: &[&str]) -> Result<()> {
+        let _held = self.lock(true)?;
+        let mut pending = self.read_pending();
+        let (pid, now) = (std::process::id(), Timestamp::now().as_second());
+        for id in ids {
+            if !pending.iter().any(|(p, by, _)| p == id && *by == pid) {
+                pending.push((id.to_string(), pid, now));
+            }
+        }
+        self.write_pending(&pending)
+    }
+
+    /// This process is done with saves to `ids`.
+    fn drop_pending(&self, ids: &[&str]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let _held = self.lock(true)?;
+        let mut pending = self.read_pending();
+        let pid = std::process::id();
+        let before = pending.len();
+        pending.retain(|(id, by, _)| !(*by == pid && ids.contains(&id.as_str())));
+        if pending.len() == before {
+            return Ok(());
+        }
+        self.write_pending(&pending)
+    }
+
+    /// Announce saves whose command never got to, so other copies hear about
+    /// them.
+    fn flush_pending(&self, _held: &Held, state: &State) -> Result<()> {
+        let pending = self.read_pending();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let cutoff = Timestamp::now().as_second() - PENDING_PATIENCE.as_secs() as i64;
+        let (stale, fresh): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, _, at)| *at < cutoff);
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut ids: Vec<&str> = stale.iter().map(|(id, _, _)| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let lines: String = ids.iter().map(|id| format!("{id}\n")).collect();
+        self.append_log(&lines, state.seq)?;
+        self.write_pending(&fresh)
+    }
+
+    /// Delete the local copy and everything about it.
+    fn forget_everything(&self, _held: &Held) -> Result<()> {
+        let issues = self.issues_dir();
+        if issues.exists() {
+            fs::remove_dir_all(&issues).with_context(|| format!("couldn't clear {}", issues.display()))?;
+        }
+        for file in ["etags", "pending", "state"] {
+            let _ = fs::remove_file(self.dir.join(file));
+        }
+        self.loaded.lock().unwrap().clear();
+        Ok(())
+    }
+
+    /// Write an issue's copy atomically.
+    ///
+    /// Its modified time is set to when the issue last changed in the store,
+    /// so `ledger closed` sorts the same on every machine. It always moves
+    /// forward, by at least a second, so the index never mistakes a new
+    /// version for the old one even on file systems that keep whole seconds.
+    fn write_copy(&self, id: &str, body: &[u8], changed: Option<Timestamp>) -> Result<()> {
+        let dir = self.issues_dir();
+        fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+        let path = dir.join(format!("{id}.md"));
+        let tmp = dir.join(format!(".{id}.md.tmp-{}", std::process::id()));
+        fs::write(&tmp, body).with_context(|| format!("couldn't write {}", tmp.display()))?;
+        let mut when = changed.map_or_else(SystemTime::now, SystemTime::from);
+        if let Some(before) = fs::metadata(&path).ok().and_then(|m| m.modified().ok())
+            && when < before + Duration::from_secs(1)
+        {
+            when = before + Duration::from_secs(1);
+        }
+        let file = fs::File::options().write(true).open(&tmp)?;
+        file.set_modified(when).with_context(|| format!("couldn't set the time on {}", tmp.display()))?;
+        drop(file);
+        fs::rename(&tmp, &path).with_context(|| format!("couldn't save {}", path.display()))?;
+        Ok(())
+    }
+
+    fn remove_copy(&self, id: &str) -> Result<()> {
+        let path = self.issues_dir().join(format!("{id}.md"));
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("couldn't remove {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // ------------------------------------------------------------ keys ----
+
+    fn issue_key(&self, id: &str) -> String {
+        format!("{}issues/{id}.md", self.url.prefix)
+    }
+
+    fn log_key(&self, seq: u64) -> String {
+        format!("{}log/{seq:020}", self.url.prefix)
+    }
+
+    fn head_key(&self) -> String {
+        format!("{}head", self.url.prefix)
+    }
+
+    /// The issue ID in an object key, if it's a usable one.
+    fn id_from_key<'a>(&self, key: &'a str) -> Option<&'a str> {
+        key.strip_prefix(&self.url.prefix)?.strip_prefix("issues/")?.strip_suffix(".md").filter(|id| valid_id(id))
+    }
+}
+
+struct LogEntry {
+    seq: u64,
+    last_modified: Option<Timestamp>,
+}
+
+/// The issues a log entry names: `<id> <etag>` or just `<id>` per line.
+fn parse_entry(body: &[u8]) -> Vec<(String, Option<String>)> {
+    let text = String::from_utf8_lossy(body);
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let id = parts.next().filter(|id| valid_id(id))?;
+            Some((id.to_string(), parts.next().map(String::from)))
+        })
+        .collect()
+}
+
+/// An ID that's safe as a file name everywhere: no separators, nothing
+/// hidden, nothing a shell or Windows would trip on.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && !id.starts_with('.')
+        && id.chars().all(|c| !c.is_control() && !c.is_whitespace() && !"/\\:*?\"<>|".contains(c))
+}
+
+/// Run `f` on every item, many at once: these are network requests, so far
+/// more can be in flight than there are cores.
+fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let threads = items.len().min(MAX_THREADS);
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(|| items.par_iter().map(&f).collect()),
+        Err(_) => items.par_iter().map(&f).collect(),
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes).with_context(|| format!("couldn't write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("couldn't save {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "../tests/common/fake_s3.rs"]
+#[allow(dead_code)]
+mod fake_s3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::issue::{Meta, Status};
+    use crate::store::Store;
+    use fake_s3::FakeS3;
+
+    /// A project on this machine whose issues live in `s3`, synced.
+    fn project(s3: &FakeS3) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().join(".ledger");
+        fs::create_dir_all(&root).unwrap();
+        let config =
+            Config { store: Some("s3://test-bucket/p".into()), endpoint: Some(s3.endpoint()), ..Config::default() };
+        let credentials = s3::Credentials { access_key: "test".into(), secret_key: "test".into(), session_token: None };
+        let remote = Remote::connect_with(&root, &config, credentials).unwrap();
+        remote.sync(false).unwrap();
+        (dir, Store::with_remote(root, remote))
+    }
+
+    fn issue(store: &Store, id: &str, deps: &[&str]) -> Issue {
+        let meta = Meta {
+            id: id.into(),
+            status: Status::Open,
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            links: Vec::new(),
+            created: None,
+            kind: Default::default(),
+            priority: 2,
+            assignee: None,
+            external_ref: None,
+            parent: None,
+            tags: Vec::new(),
+            extra: Default::default(),
+        };
+        Issue::new(meta, format!("# Issue {id}\n"), store.issues_dir().join(format!("{id}.md")), None)
+    }
+
+    #[test]
+    fn a_taken_id_is_swapped_for_a_free_one() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        // Someone else created t-1 after this machine last looked, and t-2 was deleted.
+        s3.put("p/issues/t-1.md", b"---\nid: t-1\nstatus: open\n---\n# Theirs\n");
+        s3.put("p/issues/t-2.md", b"");
+        for taken in ["t-1", "t-2"] {
+            let mut mine = issue(&store, taken, &[]);
+            store.create(&mut mine).unwrap();
+            assert_ne!(mine.id(), taken);
+            assert!(s3.get(&format!("p/issues/{}.md", mine.id())).is_some());
+        }
+        assert_eq!(s3.get("p/issues/t-1.md").unwrap().body, b"---\nid: t-1\nstatus: open\n---\n# Theirs\n");
+        assert!(s3.get("p/issues/t-2.md").unwrap().body.is_empty());
+    }
+
+    #[test]
+    fn a_batch_with_a_taken_id_keeps_its_references_right() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        s3.put("p/issues/t-a.md", b"---\nid: t-a\nstatus: open\n---\n# Theirs\n");
+        let mut batch = vec![issue(&store, "t-a", &[]), issue(&store, "t-b", &["t-a"])];
+        store.create_many(&mut batch).unwrap();
+        let new_a = batch[0].id().to_string();
+        assert_ne!(new_a, "t-a");
+        assert_eq!(batch[1].meta.deps, vec![new_a.clone()]);
+        let b = String::from_utf8(s3.get("p/issues/t-b.md").unwrap().body).unwrap();
+        assert!(b.contains(&format!("deps: [{new_a}]")), "{b}");
+        // Nothing of the batch is left half-made: no empty reservations.
+        for key in s3.keys("p/issues/") {
+            if key != "p/issues/t-a.md" {
+                assert!(!s3.get(&key).unwrap().body.is_empty(), "{key} was left reserved");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conflicting_save_runs_its_change_again_on_the_new_version() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        let mut mine = issue(&store, "t-1", &[]);
+        store.create(&mut mine).unwrap();
+        let mut loaded = store.load_one("t-1").unwrap();
+        // Meanwhile, someone else closes it.
+        let theirs = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap().replace("open", "closed");
+        s3.put("p/issues/t-1.md", theirs.as_bytes());
+        let mut runs = 0;
+        let saved = store
+            .update(&mut loaded, |i| {
+                runs += 1;
+                i.add_note("2026-11-21T00:00:00Z", "mine");
+                Ok(true)
+            })
+            .unwrap();
+        assert!(saved);
+        assert_eq!(runs, 2);
+        let text = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap();
+        assert!(text.contains("status: closed") && text.contains("mine"), "{text}");
+        assert_eq!(text.matches("mine").count(), 1);
+        // And the local copy is that version.
+        assert_eq!(fs::read_to_string(store.issues_dir().join("t-1.md")).unwrap(), text);
+    }
+
+    #[test]
+    fn a_change_someone_already_made_saves_nothing() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        let mut mine = issue(&store, "t-1", &[]);
+        store.create(&mut mine).unwrap();
+        let mut loaded = store.load_one("t-1").unwrap();
+        let theirs = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body)
+            .unwrap()
+            .replace("open", "closed")
+            .replace("priority: 2", "priority: 1");
+        s3.put("p/issues/t-1.md", theirs.as_bytes());
+        let close = |i: &mut Issue| {
+            Ok(i.status() != Status::Closed && {
+                i.meta.status = Status::Closed;
+                true
+            })
+        };
+        assert!(!store.update(&mut loaded, close).unwrap());
+        assert_eq!(loaded.status(), Status::Closed);
+        assert!(!store.root.join(".cache/remote/pending").exists());
+    }
+
+    #[test]
+    fn reads_log_entries() {
+        let entry = b"led-a1b2 9b2cf535f27731c974343645a3985328\nled-c3d4\n../evil x\n\n";
+        assert_eq!(
+            parse_entry(entry),
+            vec![
+                ("led-a1b2".to_string(), Some("9b2cf535f27731c974343645a3985328".to_string())),
+                ("led-c3d4".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn ids_must_be_safe_file_names() {
+        assert!(valid_id("led-a1b2"));
+        assert!(valid_id("ünï-1"));
+        for bad in ["", ".hidden", "a/b", "a\\b", "c:x", "a b", "tab\t", "x?"] {
+            assert!(!valid_id(bad), "{bad:?}");
+        }
+    }
+}

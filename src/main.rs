@@ -1,6 +1,6 @@
 //! ledger: a fast, human-friendly issue tracker that lives in your repository.
 
-use ledger::{cli, graph, issue, render, store, trace};
+use ledger::{cli, config, graph, issue, render, store, trace};
 
 // mimalloc is noticeably faster than the system allocator when a command
 // allocates for 100,000 issues across many threads.
@@ -15,7 +15,7 @@ use clap::Parser;
 use jiff::Timestamp;
 use rayon::prelude::*;
 
-use cli::{Cli, Command, CreateArgs, DepAction, FilterArgs, ListArgs};
+use cli::{Cli, Command, CreateArgs, DepAction, FilterArgs, InitArgs, ListArgs};
 use issue::{Issue, Meta, Status};
 use render::{Note, dim, id_text, print_json, print_rows, print_summary, red, status_text, yellow};
 use store::Store;
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<()> {
     match command {
-        Command::Init => init(),
+        Command::Init(args) => init(args),
         Command::Create(args) => create(args),
         Command::Show { id, raw, json } => show(&id, raw, json),
         Command::List(args) => list(args),
@@ -66,6 +66,7 @@ fn run(command: Command) -> Result<()> {
         Command::Unlink { id, other } => unlink(&id, &other),
         Command::Note { id, text } => note(&id, text),
         Command::Edit { id } => edit(&id),
+        Command::Sync => sync(),
         Command::Import { file, dry_run, json } => import(&file, dry_run, json),
     }
 }
@@ -92,15 +93,102 @@ fn git_user_name() -> Option<String> {
 
 // ------------------------------------------------------------- commands ----
 
-fn init() -> Result<()> {
-    if let Ok(store) = Store::discover() {
-        println!("Already tracking issues in {}", store.root.display());
+fn init(args: InitArgs) -> Result<()> {
+    let Some(url) = args.store else {
+        if let Some(root) = store::find_root()? {
+            match config::Config::load(&root)?.store {
+                Some(url) => println!("Already keeping issues in {url}"),
+                None => println!("Already tracking issues in {}", root.display()),
+            }
+            return Ok(());
+        }
+        let store = Store::init(&std::env::current_dir()?)?;
+        println!("Created {}", store.root.display());
+        println!("{}", dim("Next: ledger create \"Your first issue\""));
         return Ok(());
+    };
+    let url = config::S3Url::parse(&url)?;
+    let root = match store::find_root()? {
+        Some(root) => root,
+        None => {
+            let root = std::env::current_dir()?.join(store::LEDGER_DIR);
+            std::fs::create_dir_all(&root).with_context(|| format!("couldn't create {}", root.display()))?;
+            root
+        }
+    };
+    let mut config = config::Config::load(&root)?;
+    if let Some(existing) = &config.store {
+        if config::S3Url::parse(existing)? == url {
+            println!("Already keeping issues in {url}");
+            return Ok(());
+        }
+        bail!(
+            "this project already keeps its issues in {existing}\nhint: to move them, edit {} by hand",
+            root.join(config::CONFIG_FILE).display()
+        );
     }
-    let cwd = std::env::current_dir()?;
-    let store = Store::init(&cwd)?;
-    println!("Created {}", store.root.display());
-    println!("{}", dim("Next: ledger create \"Your first issue\""));
+    config.store = Some(url.to_string());
+    config.endpoint = args.endpoint;
+    config.region = args.region;
+
+    // Connect and check the service before saving the config, so a typo
+    // doesn't leave behind a config that breaks every command.
+    let remote = ledger::remote::Remote::connect(&root, &config)?;
+    remote.sync(true)?;
+    config.save(&root)?;
+    println!("Now keeping issues in {url}");
+
+    // Copy over any issues kept here until now, byte for byte.
+    let local = Store::local(root.clone());
+    let mut items = Vec::new();
+    for issue in local.load_all_files()?.list {
+        match std::fs::read_to_string(&issue.path) {
+            Ok(text) => items.push((issue.id().to_string(), text)),
+            Err(e) => eprintln!("{} couldn't read {}: {e}", yellow("warning:"), issue.path.display()),
+        }
+    }
+    if !items.is_empty() {
+        let uploaded = remote.upload(&items)?;
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        if !uploaded.copied.is_empty() {
+            let n = uploaded.copied.len();
+            println!("Copied {n} issue{} from {} into the store", plural(n), local.issues_dir().display());
+        }
+        if !uploaded.already.is_empty() {
+            let n = uploaded.already.len();
+            println!("{n} issue{} {} already there", plural(n), if n == 1 { "was" } else { "were" });
+        }
+        if !uploaded.clashed.is_empty() {
+            eprintln!(
+                "{} the store already has different issues with these IDs, so they weren't copied: {}",
+                yellow("warning:"),
+                uploaded.clashed.join(", ")
+            );
+        }
+        println!("{}", dim("The originals are still in .ledger/issues. Delete them once you've checked the store."));
+    }
+    println!("{}", dim("Commit .ledger/config.yaml so everyone working here uses the same store."));
+    Ok(())
+}
+
+fn sync() -> Result<()> {
+    let store = Store::discover()?;
+    let Some(remote) = store.remote() else {
+        println!("This project keeps its issues in {}, so there's nothing to sync.", store.issues_dir().display());
+        return Ok(());
+    };
+    let synced = remote.sync(true)?;
+    let count = store.load_all()?.list.len();
+    let what = if count == 1 { "the 1 issue".to_string() } else { format!("all {count} issues") };
+    println!("Checked {what} in {}", remote.url());
+    if synced.fetched + synced.removed == 0 {
+        println!("{}", dim("Your copy was already up to date."));
+    } else {
+        println!(
+            "{}",
+            dim(&format!("Fetched {} and removed {} that the change log had missed.", synced.fetched, synced.removed))
+        );
+    }
     Ok(())
 }
 
@@ -112,7 +200,7 @@ fn create(args: CreateArgs) -> Result<()> {
     let parent = args.parent.as_deref().map(|p| store.resolve_id(p)).transpose()?;
     let title = args.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Untitled");
     let id = store.new_id();
-    let issue = Issue::new(
+    let mut issue = Issue::new(
         Meta {
             id: id.clone(),
             status: Status::Open,
@@ -131,11 +219,11 @@ fn create(args: CreateArgs) -> Result<()> {
         store.issues_dir().join(format!("{id}.md")),
         None,
     );
-    store.save(&issue)?;
+    store.create(&mut issue)?;
     if args.quiet {
-        println!("{id}");
+        println!("{}", issue.id());
     } else {
-        println!("Created {}  {}", id_text(&id), issue.title());
+        println!("Created {}  {}", id_text(issue.id()), issue.title());
     }
     Ok(())
 }
@@ -149,10 +237,10 @@ fn show(query: &str, raw: bool, json: bool) -> Result<()> {
     }
     // The full text of this one issue, plus everything else (from the index) for relationships.
     let issue = store.load_path(&path)?;
+    let all = load_all(&store)?;
     if json {
-        print_json(&render::to_json(&issue, true));
+        print_json(&render::to_json(&issue, true, Some(all)));
     } else {
-        let all = load_all(&store)?;
         render::print_detail(&issue, all);
     }
     Ok(())
@@ -179,9 +267,17 @@ fn sort_for_work(issues: &mut [&Issue]) {
     trace::mark(|| "sorted".into());
 }
 
-fn output(issues: &[&Issue], json: bool, note: impl Fn(&Issue) -> Note + Sync, noun: &str, empty: &str) {
+fn output(
+    issues: &[&Issue],
+    all: &store::Issues,
+    json: bool,
+    note: impl Fn(&Issue) -> Note + Sync,
+    noun: &str,
+    empty: &str,
+) {
     if json {
-        let items: Vec<_> = issues.par_iter().map(|i| render::to_json(i, false)).collect();
+        all.prepare_related();
+        let items: Vec<_> = issues.par_iter().map(|i| render::to_json(i, false, Some(all))).collect();
         render::print_json_list(&items);
     } else {
         print_rows(issues, note);
@@ -206,7 +302,7 @@ fn list(args: ListArgs) -> Result<()> {
     } else {
         "No issues match. Try --all to include closed issues."
     };
-    output(&issues, args.filter.json, |_| Note::Tags, "issue{s}", empty);
+    output(&issues, all, args.filter.json, |_| Note::Tags, "issue{s}", empty);
     Ok(())
 }
 
@@ -221,6 +317,7 @@ fn ready(filter: FilterArgs) -> Result<()> {
     sort_for_work(&mut issues);
     output(
         &issues,
+        all,
         filter.json,
         |_| Note::Tags,
         "issue{s} ready",
@@ -236,6 +333,7 @@ fn blocked(filter: FilterArgs) -> Result<()> {
     sort_for_work(&mut issues);
     output(
         &issues,
+        all,
         filter.json,
         |i| Note::WaitingOn(all.open_deps(i).into_iter().map(String::from).collect()),
         "blocked issue{s}",
@@ -251,7 +349,7 @@ fn closed(filter: FilterArgs, limit: usize) -> Result<()> {
     // Most recently touched first; the file's modified time is the best signal we have.
     issues.par_sort_unstable_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id().cmp(b.id())));
     issues.truncate(limit);
-    output(&issues, filter.json, |_| Note::None, "closed issue{s}", "Nothing has been closed yet.");
+    output(&issues, all, filter.json, |_| Note::None, "closed issue{s}", "Nothing has been closed yet.");
     Ok(())
 }
 
@@ -260,12 +358,16 @@ fn set_status_many(queries: &[String], status: Status) -> Result<()> {
     // Resolve everything first so a typo doesn't leave a half-applied change.
     let mut issues: Vec<Issue> = queries.iter().map(|q| store.load_one(q)).collect::<Result<_>>()?;
     for issue in &mut issues {
-        if issue.status() == status {
+        let changed = store.update(issue, |i| {
+            Ok(i.status() != status && {
+                i.meta.status = status;
+                true
+            })
+        })?;
+        if !changed {
             println!("{}  is already {}  {}", id_text(issue.id()), status_text(status), dim(issue.title()));
             continue;
         }
-        issue.meta.status = status;
-        store.save(issue)?;
         let verb = match status {
             Status::InProgress => "Started",
             Status::Closed => "Closed",
@@ -289,8 +391,16 @@ fn dep_add(query: &str, dep_query: &str) -> Result<()> {
     }
     let all = load_all(&store)?;
     let cycle = graph::would_cycle(all, issue.id(), &dep_id);
-    issue.meta.deps.push(dep_id.clone());
-    store.save(&issue)?;
+    let added = store.update(&mut issue, |i| {
+        Ok(!i.meta.deps.contains(&dep_id) && {
+            i.meta.deps.push(dep_id.clone());
+            true
+        })
+    })?;
+    if !added {
+        println!("{} already depends on {}", id_text(issue.id()), id_text(&dep_id));
+        return Ok(());
+    }
     let dep_title = all.get(&dep_id).map(Issue::title).unwrap_or("");
     println!("{} now waits on {}  {}", id_text(issue.id()), id_text(&dep_id), dim(dep_title));
     if cycle {
@@ -307,13 +417,15 @@ fn dep_remove(query: &str, dep_query: &str) -> Result<()> {
     let mut issue = store.load_one(query)?;
     // Allow removing a dependency on an issue that no longer exists.
     let dep_id = store.resolve_id(dep_query).unwrap_or_else(|_| dep_query.trim().to_string());
-    let before = issue.meta.deps.len();
-    issue.meta.deps.retain(|d| d != &dep_id);
-    if issue.meta.deps.len() == before {
+    let removed = store.update(&mut issue, |i| {
+        let before = i.meta.deps.len();
+        i.meta.deps.retain(|d| d != &dep_id);
+        Ok(i.meta.deps.len() != before)
+    })?;
+    if !removed {
         println!("{} doesn't depend on {}", id_text(issue.id()), id_text(&dep_id));
         return Ok(());
     }
-    store.save(&issue)?;
     println!("{} no longer waits on {}", id_text(issue.id()), id_text(&dep_id));
     Ok(())
 }
@@ -367,24 +479,33 @@ fn dep_cycle(json: bool) -> Result<()> {
 fn link(queries: &[String]) -> Result<()> {
     let store = Store::discover()?;
     let mut issues: Vec<Issue> = queries.iter().map(|q| store.load_one(q)).collect::<Result<_>>()?;
-    issues.dedup_by(|a, b| a.id() == b.id());
+    let mut named = std::collections::HashSet::new();
+    issues.retain(|i| named.insert(i.id().to_string()));
     if issues.len() < 2 {
         bail!("linking needs at least two different issues");
     }
     let ids: Vec<String> = issues.iter().map(|i| i.id().to_string()).collect();
+    // Each link is stored once, on whichever issue of the pair was named
+    // first, so linking two issues only ever changes one file.
     let mut added = 0;
-    for issue in &mut issues {
-        let mut changed = false;
-        for other in &ids {
-            if other != issue.id() && !issue.meta.links.contains(other) {
-                issue.meta.links.push(other.clone());
-                changed = true;
-                added += 1;
+    for i in 0..issues.len() {
+        let wanted: Vec<String> = (i + 1..issues.len())
+            .filter(|&j| !issues[i].meta.links.contains(&ids[j]) && !issues[j].meta.links.contains(&ids[i]))
+            .map(|j| ids[j].clone())
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        store.update(&mut issues[i], |issue| {
+            let before = issue.meta.links.len();
+            for id in &wanted {
+                if !issue.meta.links.contains(id) {
+                    issue.meta.links.push(id.clone());
+                }
             }
-        }
-        if changed {
-            store.save(issue)?;
-        }
+            Ok(issue.meta.links.len() != before)
+        })?;
+        added += wanted.len();
     }
     if added == 0 {
         println!("Those issues are already linked.");
@@ -405,10 +526,14 @@ fn unlink(a: &str, b: &str) -> Result<()> {
         println!("{} and {} aren't linked", id_text(&ia), id_text(&ib));
         return Ok(());
     }
-    first.meta.links.retain(|l| l != &ib);
-    second.meta.links.retain(|l| l != &ia);
-    store.save(&first)?;
-    store.save(&second)?;
+    // The link may be stored on either side, or (from older versions) both.
+    let unlink_from = |issue: &mut Issue, other: &str| {
+        let before = issue.meta.links.len();
+        issue.meta.links.retain(|l| l != other);
+        Ok(issue.meta.links.len() != before)
+    };
+    store.update(&mut first, |i| unlink_from(i, &ib))?;
+    store.update(&mut second, |i| unlink_from(i, &ia))?;
     println!("Unlinked {} and {}", id_text(&ia), id_text(&ib));
     Ok(())
 }
@@ -428,8 +553,11 @@ fn note(query: &str, words: Vec<String>) -> Result<()> {
     if text.trim().is_empty() {
         bail!("the note is empty");
     }
-    issue.add_note(&now(), &text);
-    store.save(&issue)?;
+    let at = now();
+    store.update(&mut issue, |i| {
+        i.add_note(&at, &text);
+        Ok(true)
+    })?;
     println!("Added a note to {}  {}", id_text(issue.id()), dim(issue.title()));
     Ok(())
 }
@@ -437,6 +565,50 @@ fn note(query: &str, words: Vec<String>) -> Result<()> {
 fn edit(query: &str) -> Result<()> {
     let store = Store::discover()?;
     let path = store.resolve(query)?;
+    if store.remote().is_none() {
+        run_editor(&path)?;
+        // Make sure the edit left a readable file behind.
+        let text = std::fs::read_to_string(&path)?;
+        if let Err(e) = Issue::parse(&text, path.clone(), None) {
+            eprintln!("{} {e:#}", yellow("warning:"));
+        }
+        return Ok(());
+    }
+
+    // The file here is only a copy of what's in the store. Edit a scratch
+    // copy, then save just what changed, on top of whatever is in the store
+    // by then.
+    let base = store.load_path(&path)?;
+    let id = base.id().to_string();
+    let original = std::fs::read_to_string(&path)?;
+    let scratch = store.root.join(".cache").join(format!("edit-{id}.md"));
+    std::fs::write(&scratch, &original).with_context(|| format!("couldn't write {}", scratch.display()))?;
+    run_editor(&scratch)?;
+    let text = std::fs::read_to_string(&scratch)?;
+    if text == original {
+        let _ = std::fs::remove_file(&scratch);
+        println!("No changes to {}", id_text(&id));
+        return Ok(());
+    }
+    let kept =
+        |e: anyhow::Error| anyhow::anyhow!("{e:#}\nhint: nothing was saved; your edit is in {}", scratch.display());
+    let edited = Issue::parse(&text, path.clone(), None).map_err(kept)?;
+    if edited.id() != id {
+        return Err(kept(anyhow::anyhow!("an issue's ID can't change (the edit says {})", edited.id())));
+    }
+    let mut issue = base.clone();
+    let changed = store.update(&mut issue, |current| issue::merge_edit(&base, &edited, current)).map_err(kept)?;
+    let _ = std::fs::remove_file(&scratch);
+    if changed {
+        println!("Saved {}  {}", id_text(&id), issue.title());
+    } else {
+        println!("No changes to {}", id_text(&id));
+    }
+    Ok(())
+}
+
+/// Open `path` in `$VISUAL` or `$EDITOR`, and wait for it to close.
+fn run_editor(path: &std::path::Path) -> Result<()> {
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|e| !e.trim().is_empty())
@@ -447,16 +619,11 @@ fn edit(query: &str) -> Result<()> {
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
         .arg("sh")
-        .arg(&path)
+        .arg(path)
         .status()
         .with_context(|| format!("couldn't start your editor ({editor})"))?;
     if !status.success() {
         bail!("{editor} exited with {status}");
-    }
-    // Make sure the edit left a readable file behind.
-    let text = std::fs::read_to_string(&path)?;
-    if let Err(e) = Issue::parse(&text, path.clone(), None) {
-        eprintln!("{} {e:#}", yellow("warning:"));
     }
     Ok(())
 }
@@ -470,9 +637,9 @@ fn import(file: &str, dry_run: bool, json: bool) -> Result<()> {
         std::fs::read_to_string(file).with_context(|| format!("couldn't read {file}"))?
     };
     let (store, _) = Store::discover_or_init()?;
-    let outcome = ledger::import::plan(&store, &yaml, &now())?;
+    let mut outcome = ledger::import::plan(&store, &yaml, &now())?;
     if !dry_run {
-        ledger::import::write(&store, &outcome)?;
+        ledger::import::write(&store, &mut outcome)?;
     }
 
     if json {
@@ -485,7 +652,7 @@ fn import(file: &str, dry_run: bool, json: bool) -> Result<()> {
         let items: Vec<Created> = outcome
             .created
             .iter()
-            .map(|p| Created { key: p.key.as_deref(), issue: render::to_json(&p.issue, false) })
+            .map(|p| Created { key: p.key.as_deref(), issue: render::to_json(&p.issue, false, None) })
             .collect();
         print_json(&items);
         return Ok(());
@@ -515,10 +682,6 @@ fn import(file: &str, dry_run: bool, json: bool) -> Result<()> {
             line.push_str(&format!("  {}", yellow(&format!("waits on {}", issue.meta.deps.join(", ")))));
         }
         println!("{line}");
-    }
-    if !outcome.updated.is_empty() {
-        let ids: Vec<String> = outcome.updated.iter().map(|i| id_text(i.id())).collect();
-        println!("{} {}", if dry_run { "Would also link back from" } else { "Also linked back from" }, ids.join(", "));
     }
     for cycle in &outcome.cycles {
         let mut chain = cycle.clone();

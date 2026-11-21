@@ -51,7 +51,7 @@ fn parsing(c: &mut Criterion) {
 fn whole_project(c: &mut Criterion) {
     let spec = common::spec();
     let project = common::project(spec);
-    let store = Store { root: project.join(".ledger") };
+    let store = Store::local(project.join(".ledger"));
     let all = store.load_all_files().unwrap();
     let bytes: u64 = all.list.iter().map(|i| i.body.len() as u64).sum();
 

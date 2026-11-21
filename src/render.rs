@@ -319,7 +319,7 @@ pub fn print_detail(issue: &Issue, all: &Issues) {
     section("Blocked by", blockers.iter().map(|s| s.to_string()).collect());
     section("Blocking", blocking.iter().map(|i| i.id().to_string()).collect());
     section("Sub-issues", children.iter().map(|i| i.id().to_string()).collect());
-    section("Related", m.links.clone());
+    section("Related", all.related(issue).into_iter().map(String::from).collect());
 
     print!("{out}");
 }
@@ -344,6 +344,11 @@ pub fn human_time(raw: &str) -> String {
     };
     let when = ts.strftime("%Y-%m-%d %H:%M UTC").to_string();
     format!("{when} {}", dim(&format!("({})", ago(ts, Timestamp::now()))))
+}
+
+/// `3 hours ago`.
+pub fn ago_from_now(then: Timestamp) -> String {
+    ago(then, Timestamp::now())
 }
 
 fn ago(then: Timestamp, now: Timestamp) -> String {
@@ -376,7 +381,8 @@ pub struct IssueJson<'a> {
     parent: Option<&'a str>,
     tags: &'a [String],
     deps: &'a [String],
-    links: &'a [String],
+    /// Both ways: links stored on this issue, then issues that link to it.
+    links: Links<'a>,
     external_ref: Option<&'a str>,
     created: Option<&'a str>,
     path: String,
@@ -384,7 +390,18 @@ pub struct IssueJson<'a> {
     body: Option<&'a str>,
 }
 
-pub fn to_json(issue: &Issue, with_body: bool) -> IssueJson<'_> {
+/// An issue's links in JSON: borrowed as stored when no other issue links to
+/// it, which is nearly always, so most issues allocate nothing for them.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Links<'a> {
+    Own(&'a [String]),
+    Both(Vec<&'a str>),
+}
+
+/// An issue as JSON. With `all`, `links` includes issues that link to this
+/// one; without it, only the links stored on the issue itself.
+pub fn to_json<'a>(issue: &'a Issue, with_body: bool, all: Option<&'a Issues>) -> IssueJson<'a> {
     let m = &issue.meta;
     IssueJson {
         id: issue.id(),
@@ -396,7 +413,14 @@ pub fn to_json(issue: &Issue, with_body: bool) -> IssueJson<'_> {
         parent: m.parent.as_deref(),
         tags: &m.tags,
         deps: &m.deps,
-        links: &m.links,
+        links: match all.map(|all| all.linking_to(issue)) {
+            Some(back) if !back.is_empty() => {
+                let mut both: Vec<&str> = m.links.iter().map(String::as_str).collect();
+                both.extend(back.into_iter().filter(|id| !m.links.iter().any(|l| l == id)));
+                Links::Both(both)
+            }
+            _ => Links::Own(&m.links),
+        },
         external_ref: m.external_ref.as_deref(),
         created: m.created.as_deref(),
         path: issue.path.display().to_string(),

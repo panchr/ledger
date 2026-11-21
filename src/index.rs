@@ -409,7 +409,7 @@ fn encode_index<'a>(entries: impl Iterator<Item = (&'a str, Stamp, Record<'a>)>)
 fn save_index(store: &Store, path: &Path, buf: &[u8]) -> Result<()> {
     let cache = store.root.join(CACHE_DIR);
     fs::create_dir_all(&cache)?;
-    ensure_ignored(store);
+    ensure_ignored(&store.root);
     let tmp = cache.join(format!(".index.tmp-{}", std::process::id()));
     {
         let mut file = fs::File::create(&tmp)?;
@@ -420,8 +420,8 @@ fn save_index(store: &Store, path: &Path, buf: &[u8]) -> Result<()> {
 }
 
 /// Keep the cache out of git with a `.ledger/.gitignore`, written once.
-fn ensure_ignored(store: &Store) {
-    let ignore = store.root.join(".gitignore");
+pub(crate) fn ensure_ignored(ledger_dir: &Path) {
+    let ignore = ledger_dir.join(".gitignore");
     if !ignore.exists() {
         let _ = fs::write(ignore, "# Rebuilt automatically by ledger; safe to delete.\n/.cache/\n");
     }
@@ -595,7 +595,7 @@ mod tests {
     fn project(count: usize) -> (tempfile::TempDir, Store) {
         let dir = tempfile::TempDir::new().unwrap();
         fixture::generate(dir.path(), Spec { count, seed: 9 }).unwrap();
-        let store = Store { root: dir.path().join(".ledger") };
+        let store = Store::local(dir.path().join(".ledger"));
         for entry in fs::read_dir(store.issues_dir()).unwrap() {
             backdate(&entry.unwrap().path(), 3600);
         }

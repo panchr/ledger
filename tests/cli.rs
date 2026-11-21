@@ -96,16 +96,33 @@ fn list_hides_closed_unless_asked() {
 }
 
 #[test]
-fn links_are_symmetric() {
+fn links_show_both_ways_but_are_stored_once() {
     let p = Project::new();
     let a = p.create("A", &[]);
     let b = p.create("B", &[]);
+    let c = p.create("C", &[]);
     p.run(&["link", &a, &b]);
+    // Only the first issue named changes, so linking never touches two files.
     assert!(p.file(&a).contains(&format!("links: [{b}]")));
-    assert!(p.file(&b).contains(&format!("links: [{a}]")));
+    assert!(p.file(&b).contains("links: []"));
+    // But each shows the other.
+    assert!(p.run(&["show", &b]).contains(&format!("Related\n  {a}")));
+    let json: serde_json::Value = serde_json::from_str(&p.run(&["show", &b, "--json"])).unwrap();
+    assert_eq!(json["links"], serde_json::json!([a]));
+    let list: serde_json::Value = serde_json::from_str(&p.run(&["list", "--json"])).unwrap();
+    let b_row = list.as_array().unwrap().iter().find(|row| row["id"] == b.as_str()).unwrap();
+    assert_eq!(b_row["links"], serde_json::json!([a]));
+    assert!(p.run(&["link", &b, &a]).contains("already linked"));
+
+    // A link stored on both sides, as older versions wrote them, comes off both.
+    let both = p.file(&c).replace("links: []", &format!("links: [{a}]"));
+    std::fs::write(p.dir.path().join(format!(".ledger/issues/{c}.md")), both).unwrap();
+    p.run(&["link", &a, &c]);
+    p.run(&["unlink", &c, &a]);
+    assert!(p.file(&a).contains(&format!("links: [{b}]")));
+    assert!(p.file(&c).contains("links: []"));
     p.run(&["unlink", &b, &a]);
     assert!(p.file(&a).contains("links: []"));
-    assert!(p.file(&b).contains("links: []"));
 }
 
 #[test]
@@ -271,7 +288,9 @@ fn import_builds_a_whole_plan() {
     assert!(epic_file.contains("type: epic\npriority: 0\n"));
     assert!(epic_file.contains("## Notes") && epic_file.contains("First note"));
     assert!(epic_file.contains(&format!("links: [{existing}]")));
-    assert!(p.file(&existing).contains(&format!("links: [{epic}]")));
+    // The link is stored on the new issue only, so the existing one is untouched.
+    assert!(p.file(&existing).contains("links: []"));
+    assert!(p.run(&["show", &existing]).contains(&epic));
     assert!(p.file(&a).contains(&format!("parent: {epic}")));
     assert!(p.file(&b).contains(&format!("deps: [{a}]")));
     assert!(p.run(&["blocked"]).contains(&b));
