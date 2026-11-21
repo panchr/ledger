@@ -47,6 +47,19 @@ version keeps both. `ledger edit` is the exception: it merges the edited file
 with the new version three ways, and if both changed the text, it stops and
 keeps the edit in a file rather than guessing.
 
+### Lost answers
+
+A save whose answer never arrives (a timeout, a dropped connection) is
+retried, and if the first try actually landed, the retry gets a 412 that looks
+just like someone else's save. Making the change again would make it twice: a
+note added twice, or an edit reported as a conflict with itself.
+
+So each save gets a random name, and each version of an issue carries the
+names of the last 16 saves it includes, in its metadata
+(`x-amz-meta-ledger-saves`). Every save passes the list on. After a 412, a
+save looks for its own name in the current version, and if it's there, the
+save is done, however many others have landed on top of it since.
+
 ### Relationships are stored on one side
 
 Dependencies, parents and links each live on one issue only: a child names
@@ -98,16 +111,29 @@ New IDs are random, as in a local project. Creating an issue is a
 `If-None-Match: *` write, so a taken ID fails and ledger picks another.
 `ledger import` reserves every ID in the plan first (as empty objects), swaps
 any that were taken, and only then fills them in, so references between the
-new issues are always right.
+new issues are always right. If any can't be written, the ones that were are
+emptied again, so running the import again never creates them twice.
 
 ## The local copy
 
 `.ledger/.cache/remote/` holds a copy of every issue, read by the same code as
 `.ledger/issues` in a local project, so the index, partial IDs and every
-command work unchanged. A lock file keeps two commands on the same machine
-from updating it at once. A save only writes its new version to the copy if
-the copy still holds a version that save has seen, so a slow save never
-overwrites a newer version that another command already fetched.
+command work unchanged.
+
+Several commands on one machine can run at once, so the copy has a lock. It's
+only held while writing files, never while waiting on the network, so one slow
+request never holds up another command. Every file in the copy is replaced
+whole, so reading needs no lock.
+
+Since requests go out without the lock, two commands can fetch the same issue
+at once and get different versions back. Each answer is only written if the
+copy still holds the version it held when the request went out; otherwise the
+issue is asked for again. A save likewise only writes its version if the copy
+holds one the save has seen, and asks again if not.
+
+`ledger edit` works on a scratch copy, with a new name each time, so two edits
+of one issue never overwrite each other, and an edit kept after a failure is
+never overwritten by the next.
 
 Offline, commands that only read still work, with a warning saying how old the
 copy is. Saves need the store, and fail with a clear message.
@@ -132,9 +158,15 @@ and says why.
 ## Known limits
 
 - **ETags are content hashes** on most services, so a version that goes
-  A → B → A looks unchanged. In the rare case that an old save's answer
-  arrives after all of that, the local copy can hold B until the next change
-  or full listing. The store itself is never wrong.
+  A → B → A looks unchanged to the local copy. In rare timings that leaves the
+  copy one version behind until the next change or full listing. The store
+  itself is never wrong.
+- **A save whose answer is lost and then can't be retried at all** (the
+  network stays down) reports an error, though it may have landed. Running it
+  again makes the change twice.
+- **More than 16 saves on one issue during one save's retries** push its name
+  out of the history, so it would be made again. That would take a very busy
+  issue and a very slow network at once.
 - **There's no `delete` command yet.** Tombstones written by other tools are
   understood: the issue disappears from every copy.
 - **Credentials come from the environment or an AWS profile.** There's no

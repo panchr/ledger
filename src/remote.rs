@@ -26,19 +26,26 @@
 //!
 //! ```text
 //! issues/<id>.md   The copies.
-//! etags            Which version (ETag) of each issue its copy is.
+//! etags            Which version (ETag and history) of each issue its copy is.
 //! state            Where the copy came from, how far through the log it's read,
 //!                  and when it last listed every issue.
 //! pending          Saves that may not be in the log yet (normally absent).
 //! lock             Held while anything here changes.
 //! ```
 //!
+//! Every file here is replaced whole (written to a temp file, then renamed),
+//! so it can be read without the lock. The lock is only held while writing,
+//! never during a request, so a slow network never holds up other commands.
+//!
 //! # Staying current
 //!
 //! Every command starts by listing the log after the last entry it read: one
 //! request, which comes back empty when nothing changed. Each new entry names
 //! issues to fetch, and each is fetched with `If-None-Match` on the copy's
-//! ETag, so an unchanged issue costs no download.
+//! ETag, so an unchanged issue costs no download. An answer is only written
+//! into the copy if the copy still holds the version it did when the request
+//! went out; if another command here changed it meanwhile, it's asked for
+//! again (see `commit`).
 //!
 //! The log is only a hint about what to fetch. Every ten minutes, or when the
 //! log can't be trusted, ledger lists every issue object instead and fetches
@@ -56,11 +63,22 @@
 //! it depends on and what it links to), so no change ever has to touch two
 //! objects at once to stay consistent.
 //!
+//! A save whose answer is lost can't tell a 412 caused by its own retry from
+//! one caused by someone else, and making the change again would make it
+//! twice. So each save has a random name, and each version carries the names
+//! of the last few saves it includes in its metadata (`x-amz-meta-ledger-saves`),
+//! passed on by every save. A save that finds its own name in the current
+//! version is done, however many saves have landed on top of it since.
+//!
 //! After a save lands, ledger appends a log entry. Log numbers are taken with
 //! `If-None-Match: *`, so two clients can never take the same one, and a
 //! number is only tried once the one before it exists, so the log has no
-//! holes. A reader that finds a hole stops just before it, and if the hole is
-//! still there a minute later, lists everything instead.
+//! holes. (One can only appear if a write gives up while another to the same
+//! number is still in flight, which `append_log` waits out rather than
+//! skipping.) A reader that finds a hole stops just before it, and if the hole
+//! is still there a minute later, lists everything instead. A full listing's
+//! cursor also stops before a hole younger than that, so the entry that fills
+//! it is still read.
 //!
 //! # Why a log and not one manifest object
 //!
@@ -98,6 +116,10 @@ const HEAD_EVERY: u64 = 256;
 const LIST_PAGE: usize = 1000;
 /// Most requests at once.
 const MAX_THREADS: usize = 32;
+/// How many saves a version's history remembers. Enough to cover every save
+/// that could land while another save's lost answer is retried; 16 short
+/// names fit easily in S3's 2 KB of metadata.
+const HISTORY: usize = 16;
 
 const MARKDOWN: &str = "text/markdown; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -113,12 +135,11 @@ pub struct Synced {
 /// How a save went.
 #[derive(Debug)]
 pub enum Saved {
-    Done,
+    /// Saved. If the store already has a newer version that includes this
+    /// save, here's its text.
+    Done(Option<String>),
     /// Someone else saved first. Here's what's there now.
-    Changed {
-        text: String,
-        etag: String,
-    },
+    Changed { text: String, etag: String },
     /// The issue is gone, or (for a new one) the ID belongs to a deleted issue.
     Gone,
 }
@@ -157,13 +178,31 @@ struct State {
     synced_at: i64,
 }
 
+/// What the copy knows about the version of an issue it holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Known {
+    etag: String,
+    /// The version's history: the saves it includes, newest first (see
+    /// "Saving" above).
+    saves: String,
+}
+
 /// One save to record locally and announce.
 struct Written<'a> {
     id: &'a str,
     etag: &'a str,
     text: &'a str,
+    saves: &'a str,
     /// Versions of the issue this save saw before it landed (see `after_save`).
     seen: &'a [String],
+}
+
+/// The answer to a request for one issue, and which version the copy held
+/// when the request went out.
+struct Fetched {
+    id: String,
+    before: Option<String>,
+    result: Result<Get>,
 }
 
 /// Proof that this process holds the lock on the local copy. Released when
@@ -181,9 +220,9 @@ pub struct Remote {
     dir: PathBuf,
     /// The `.ledger` folder.
     root: PathBuf,
-    /// The ETag of each issue as it was loaded, so a save can tell whether
-    /// someone else changed it since.
-    loaded: Mutex<HashMap<String, String>>,
+    /// The version of each issue as it was loaded, so a save can tell
+    /// whether someone else changed it since.
+    loaded: Mutex<HashMap<String, Known>>,
 }
 
 impl Remote {
@@ -208,7 +247,13 @@ impl Remote {
                 aws
             }
         };
-        let source = format!("{url} via {}://{}", endpoint.scheme, endpoint.host);
+        // What the copy is a copy of. Not the region: the bucket is the same
+        // whichever region a shell happens to name, so a different
+        // AWS_REGION shouldn't throw the copy away.
+        let source = match &config.endpoint {
+            Some(_) => format!("{url} via {}://{}", endpoint.scheme, endpoint.host),
+            None => url.to_string(),
+        };
         let host = endpoint.host.clone();
         Ok(Remote {
             client: Client::new(endpoint, &url.bucket, &region, credentials),
@@ -235,36 +280,55 @@ impl Remote {
 
     /// Bring the local copy up to date: read the log, or with `full` (or when
     /// it's due), list every issue.
+    ///
+    /// Requests go out without the lock, so a slow network never holds up
+    /// other commands on this machine. The lock is only taken to write down
+    /// what came back (see `commit`).
     pub fn sync(&self, full: bool) -> Result<Synced> {
-        let held = self.lock(true)?;
         let mut state = self.read_state();
         if state.source != self.source {
-            // A new store, or a different one: whatever is here belongs to
-            // something else.
-            self.forget_everything(&held)?;
-            state = State { source: self.source.clone(), ..State::default() };
+            // Make sure the new store works before throwing away a copy of
+            // the old one, so a typo in the config costs nothing.
+            self.check_conditional_writes()
+                .with_context(|| format!("couldn't check that {} supports conditional writes", self.host))?;
+            state = self.start_over()?;
         }
         if !state.checked {
             self.check_conditional_writes()
                 .with_context(|| format!("couldn't check that {} supports conditional writes", self.host))?;
+            let held = self.lock(true)?;
+            state = self.read_state();
             state.checked = true;
             self.write_state(&held, &state)?;
             trace::mark(|| "checked for conditional writes".into());
         }
-        self.flush_pending(&held, &state)?;
+        self.flush_pending(state.seq)?;
         let due = Timestamp::now().as_second() - state.listed_at >= LIST_EVERY.as_secs() as i64;
         let synced = if full || state.listed_at == 0 || due {
-            self.list_everything(&held, &mut state)?
+            self.list_everything(&state)?
         } else {
-            match self.read_log(&held, &mut state)? {
+            match self.read_log(&state)? {
                 Some(synced) => synced,
-                None => self.list_everything(&held, &mut state)?,
+                None => self.list_everything(&state)?,
             }
         };
-        state.synced_at = Timestamp::now().as_second();
-        self.write_state(&held, &state)?;
         trace::mark(|| format!("synced ({} fetched, {} removed)", synced.fetched, synced.removed));
         Ok(synced)
+    }
+
+    /// The copy here is of another store, or there's none yet: start afresh.
+    /// The new store has been checked already.
+    fn start_over(&self) -> Result<State> {
+        let held = self.lock(true)?;
+        let state = self.read_state();
+        if state.source == self.source {
+            // Another command just did.
+            return Ok(state);
+        }
+        self.forget_everything(&held)?;
+        let state = State { source: self.source.clone(), checked: true, ..State::default() };
+        self.write_state(&held, &state)?;
+        Ok(state)
     }
 
     /// Has this machine ever finished a full copy of the store?
@@ -282,7 +346,7 @@ impl Remote {
     /// Read the log from where this copy left off, and fetch what it names.
     /// `None` means the log has a hole that isn't going to fill, so the
     /// caller should list everything instead.
-    fn read_log(&self, held: &Held, state: &mut State) -> Result<Option<Synced>> {
+    fn read_log(&self, state: &State) -> Result<Option<Synced>> {
         let (entries, date) = self.list_log_after(state.seq)?;
         trace::mark(|| format!("listed the log ({} new entries)", entries.len()));
         let mut usable = Vec::new();
@@ -294,11 +358,7 @@ impl Remote {
             if entry.seq > expected {
                 // Entry `expected` isn't there, but a later one is. Either it's
                 // still on its way, or the client writing it gave up.
-                let waited = match (date, entry.last_modified) {
-                    (Some(now), Some(then)) => now.as_second() - then.as_second(),
-                    _ => 0,
-                };
-                if usable.is_empty() && waited > HOLE_PATIENCE.as_secs() as i64 {
+                if usable.is_empty() && hole_is_old(entry, date) {
                     return Ok(None);
                 }
                 break;
@@ -307,7 +367,7 @@ impl Remote {
             expected += 1;
         }
         let Some(&last) = usable.last() else {
-            return Ok(Some(Synced::default()));
+            return self.commit(Vec::new(), state.seq, false).map(Some);
         };
         let bodies = in_parallel(&usable, |&seq| self.client.get(&self.log_key(seq), None));
         let mut wanted = Vec::new();
@@ -316,120 +376,174 @@ impl Remote {
                 wanted.extend(parse_entry(&object.body));
             }
         }
-        let synced = self.refresh(held, wanted)?;
-        state.seq = last;
-        Ok(Some(synced))
+        let fetched = self.fetch(wanted);
+        self.commit(fetched, last, false).map(Some)
     }
 
-    /// Fetch the named issues where the copy isn't already the named version.
-    fn refresh(&self, _held: &Held, wanted: Vec<(String, Option<String>)>) -> Result<Synced> {
-        let mut etags = self.read_etags();
+    /// Ask for the named issues where the copy isn't already the named
+    /// version (`None` names no version: ask anyway). Each request names the
+    /// copy's version, so an unchanged issue costs no download.
+    fn fetch(&self, wanted: Vec<(String, Option<String>)>) -> Vec<Fetched> {
+        let etags = self.read_etags();
         // Each issue once; a version named by a later entry wins.
         let mut by_id: HashMap<String, Option<String>> = HashMap::new();
         for (id, etag) in wanted {
             by_id.insert(id, etag);
         }
         let dir = self.issues_dir();
-        let todo: Vec<(String, Option<String>)> = by_id
+        let todo: Vec<(String, Option<String>, Option<String>)> = by_id
             .into_iter()
             .filter_map(|(id, named)| {
-                let have = etags.get(&id).filter(|_| dir.join(format!("{id}.md")).is_file()).cloned();
+                let before = etags.get(&id).map(|k| k.etag.clone());
+                let have = before.clone().filter(|_| dir.join(format!("{id}.md")).is_file());
                 match (&named, &have) {
                     (Some(named), Some(have)) if named == have => None,
-                    _ => Some((id, have)),
+                    _ => Some((id, before, have)),
                 }
             })
             .collect();
-        let results =
-            in_parallel(&todo, |(id, have)| (id.clone(), self.client.get(&self.issue_key(id), have.as_deref())));
-        self.apply(&mut etags, results)
+        in_parallel(&todo, |(id, before, have)| Fetched {
+            id: id.clone(),
+            before: before.clone(),
+            result: self.client.get(&self.issue_key(id), have.as_deref()),
+        })
     }
 
-    /// Write fetched issues into the copy, then record their versions.
-    fn apply(&self, etags: &mut HashMap<String, String>, results: Vec<(String, Result<Get>)>) -> Result<Synced> {
-        let mut synced = Synced::default();
-        let mut first_error = None;
-        let mut changed = false;
-        for (id, result) in results {
-            match result {
-                Ok(Get::Found(object)) if object.body.is_empty() => {
-                    self.remove_copy(&id)?;
-                    changed |= etags.remove(&id).is_some();
-                    synced.removed += 1;
+    /// Write what came back into the copy, and move the cursor to `seq`.
+    ///
+    /// Each answer is only written if the copy still holds the version it did
+    /// when the request went out. If another command here changed it in the
+    /// meantime, there's no telling whose version is newer, so it's asked for
+    /// again.
+    fn commit(&self, fetched: Vec<Fetched>, seq: u64, listed: bool) -> Result<Synced> {
+        let mut synced = Synced { listed_everything: listed, ..Synced::default() };
+        let mut fetched = fetched;
+        for round in 0..4 {
+            let mut again = Vec::new();
+            let mut first_error = None;
+            {
+                let held = self.lock(true)?;
+                let mut state = self.read_state();
+                if state.source != self.source {
+                    // Another command started over for a different store.
+                    return Ok(synced);
                 }
-                Ok(Get::Found(object)) => {
-                    // The copy goes first: if this stops halfway, the etags
-                    // file names an older version than the copy holds, which
-                    // only costs a needless retry on the next save.
-                    self.write_copy(&id, &object.body, object.last_modified)?;
-                    etags.insert(id, object.etag);
-                    changed = true;
-                    synced.fetched += 1;
+                let mut etags = self.read_etags();
+                let mut changed = false;
+                let mut removed = HashSet::new();
+                for f in fetched {
+                    if etags.get(&f.id).map(|k| &k.etag) != f.before.as_ref() {
+                        again.push((f.id, None));
+                        continue;
+                    }
+                    match f.result {
+                        Ok(Get::Found(object)) if !object.body.is_empty() => {
+                            // The copy goes first: if this stops halfway, the
+                            // etags file names an older version than the copy
+                            // holds, which only costs a needless retry on the
+                            // next save.
+                            self.write_copy(&f.id, &object.body, object.last_modified)?;
+                            etags.insert(f.id, Known { etag: object.etag, saves: object.saves });
+                            changed = true;
+                            synced.fetched += 1;
+                        }
+                        // Empty: deleted, or an ID being reserved.
+                        Ok(Get::Found(_) | Get::NotFound) => {
+                            self.remove_copy(&f.id)?;
+                            changed |= etags.remove(&f.id).is_some();
+                            removed.insert(f.id);
+                        }
+                        Ok(Get::NotModified) => {}
+                        Err(e) => {
+                            first_error.get_or_insert(e);
+                        }
+                    }
                 }
-                Ok(Get::NotModified) => {}
-                Ok(Get::NotFound) => {
-                    self.remove_copy(&id)?;
-                    changed |= etags.remove(&id).is_some();
-                    synced.removed += 1;
+                synced.removed += removed.len();
+                if changed {
+                    self.write_etags(&held, &etags)?;
                 }
-                Err(e) => {
-                    first_error.get_or_insert(e);
+                if first_error.is_none() && round == 0 {
+                    let now = Timestamp::now().as_second();
+                    state.seq = state.seq.max(seq);
+                    if listed {
+                        state.listed_at = now;
+                    }
+                    state.synced_at = now;
+                    self.write_state(&held, &state)?;
                 }
             }
+            if let Some(e) = first_error {
+                return Err(e);
+            }
+            if again.is_empty() {
+                break;
+            }
+            // Rare: two commands here fetching the same issue at once. If it
+            // keeps happening, the next full listing settles it.
+            fetched = self.fetch(again);
         }
-        if changed {
-            self.write_etags(etags)?;
-        }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(synced),
-        }
+        Ok(synced)
     }
 
     /// List every issue in the store, and make the copy match.
-    fn list_everything(&self, _held: &Held, state: &mut State) -> Result<Synced> {
+    fn list_everything(&self, state: &State) -> Result<Synced> {
         // Find the end of the log first. Anything saved after this point gets
         // a later entry, which the next sync reads.
         let end = self.find_log_end(state.seq)?;
-        let mut etags = self.read_etags();
+        let etags = self.read_etags();
         let listed = self.list_issues(&etags)?;
         trace::mark(|| format!("listed {} issue objects", listed.len()));
-        let on_disk: HashSet<String> = crate::store::list(&self.issues_dir())
+        let dir = self.issues_dir();
+        let on_disk: HashSet<String> = crate::store::list(&dir)
             .map(|l| l.names().filter_map(|n| n.strip_suffix(".md")).map(String::from).collect())
             .unwrap_or_default();
 
         let mut seen = HashSet::with_capacity(listed.len());
         let mut fetch = Vec::new();
-        let mut results = Vec::new();
+        let mut same = Vec::new();
+        let mut gone = HashSet::new();
         for object in &listed {
             let Some(id) = self.id_from_key(&object.key) else { continue };
-            seen.insert(id.to_string());
+            seen.insert(id);
             if object.size == 0 {
                 // A deleted issue, or an ID being reserved.
                 if on_disk.contains(id) || etags.contains_key(id) {
-                    results.push((id.to_string(), Ok(Get::NotFound)));
+                    gone.insert(id.to_string());
                 }
-            } else if etags.get(id) != Some(&object.etag) || !on_disk.contains(id) {
+            } else if etags.get(id).map(|k| &k.etag) != Some(&object.etag) || !on_disk.contains(id) {
                 fetch.push(id.to_string());
+            } else {
+                same.push((id, object.size));
             }
         }
+        // A copy with the right version but the wrong size was cut short, by
+        // a power cut, say. Fetch it again.
+        let torn: Vec<String> = same
+            .par_iter()
+            .filter(|(id, size)| fs::metadata(dir.join(format!("{id}.md"))).map(|m| m.len()).ok() != Some(*size))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        fetch.extend(torn);
         // Copies of issues that aren't in the store at all any more.
         for id in on_disk.iter().chain(etags.keys()) {
-            if !seen.contains(id) {
-                results.push((id.clone(), Ok(Get::NotFound)));
+            if !seen.contains(id.as_str()) {
+                gone.insert(id.clone());
             }
         }
-        results.dedup_by(|a, b| a.0 == b.0);
-        results.extend(in_parallel(&fetch, |id| (id.clone(), self.client.get(&self.issue_key(id), None))));
-        let mut synced = self.apply(&mut etags, results)?;
-        synced.listed_everything = true;
-        state.seq = end;
-        state.listed_at = Timestamp::now().as_second();
-        Ok(synced)
+        let before = |id: &str| etags.get(id).map(|k| k.etag.clone());
+        let mut fetched: Vec<Fetched> =
+            gone.into_iter().map(|id| Fetched { before: before(&id), id, result: Ok(Get::NotFound) }).collect();
+        fetched.extend(in_parallel(&fetch, |id| Fetched {
+            id: id.clone(),
+            before: before(id),
+            result: self.client.get(&self.issue_key(id), None),
+        }));
+        self.commit(fetched, end, true)
     }
 
     /// Every issue object, in key order.
-    fn list_issues(&self, known: &HashMap<String, String>) -> Result<Vec<s3::Listed>> {
+    fn list_issues(&self, known: &HashMap<String, Known>) -> Result<Vec<s3::Listed>> {
         let prefix = format!("{}issues/", self.url.prefix);
         // A listing returns 1,000 keys a request, so 100,000 issues would be
         // 100 requests in a row. Instead, split the keys at every thousandth
@@ -489,8 +603,21 @@ impl Remote {
                 start = hint;
             }
         }
-        let (entries, _) = self.list_log_after(start)?;
-        Ok(entries.last().map_or(start, |e| e.seq.max(start)))
+        // Stop before a hole that may still fill, as `read_log` does. A
+        // client that took the number is still writing it, and a cursor past
+        // it would never read it.
+        let (entries, date) = self.list_log_after(start)?;
+        let mut end = start;
+        for entry in &entries {
+            if entry.seq <= end {
+                continue;
+            }
+            if entry.seq > end + 1 && !hole_is_old(entry, date) {
+                break;
+            }
+            end = entry.seq;
+        }
+        Ok(end)
     }
 
     /// Every log entry after `seq`, and the service's clock.
@@ -525,7 +652,9 @@ impl Remote {
         let key = format!("{}checks/{:016x}", self.url.prefix, fastrand::u64(..));
         let first = match self.client.put(&key, b"checking conditional writes", Condition::Create, TEXT)? {
             Put::Done(etag) => etag,
-            Put::PreconditionFailed => bail!("a check object at {key} already exists, which shouldn't happen"),
+            Put::PreconditionFailed | Put::Busy => {
+                bail!("a check object at {key} already exists, which shouldn't happen")
+            }
         };
         let ignored = |header: &str| {
             anyhow!(
@@ -560,19 +689,26 @@ impl Remote {
 
     /// Load the local copy of an issue, remembering which version it is.
     pub fn load(&self, path: &Path) -> Result<Issue> {
+        Ok(self.load_text(path)?.0)
+    }
+
+    /// Load the local copy of an issue and its text, remembering which
+    /// version it is.
+    pub fn load_text(&self, path: &Path) -> Result<(Issue, String)> {
         // Under the lock, so the copy and its ETag are read as a pair.
         let _held = self.lock(false)?;
-        let issue = crate::store::load_file(path)?;
+        let (text, modified) = crate::store::read_file(path)?;
+        let issue = Issue::parse(&text, path.to_path_buf(), modified)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if let Some(etag) = self.read_etags().remove(stem) {
-            self.loaded.lock().unwrap().insert(issue.id().to_string(), etag);
+        if let Some(known) = self.read_known(stem) {
+            self.loaded.lock().unwrap().insert(issue.id().to_string(), known);
         }
-        Ok(issue)
+        Ok((issue, text))
     }
 
     /// The version of an issue as it was loaded, if it was.
     pub fn loaded_version(&self, id: &str) -> Option<String> {
-        self.loaded.lock().unwrap().get(id).cloned()
+        self.loaded.lock().unwrap().get(id).map(|k| k.etag.clone())
     }
 
     /// Save one issue, if it's still at version `base` (or, with no base,
@@ -585,27 +721,43 @@ impl Remote {
             Some(etag) => Condition::Match(etag),
             None => Condition::Create,
         };
-        let etag = match self.client.put(&key, text.as_bytes(), condition, MARKDOWN)? {
-            Put::Done(etag) => etag,
-            Put::PreconditionFailed => match self.client.get(&key, None)? {
-                // Exactly what we meant to write: our own save, whose answer
-                // was lost and whose retry then failed against itself. Or
-                // someone else made the very same change. Either way, done.
-                Get::Found(object) if object.body == text.as_bytes() => object.etag,
-                Get::Found(object) if !object.body.is_empty() => {
-                    let text = String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
-                    self.loaded.lock().unwrap().insert(id.to_string(), object.etag.clone());
-                    return Ok(Saved::Changed { text, etag: object.etag });
-                }
-                _ => {
-                    self.drop_pending(&[id])?;
-                    return Ok(Saved::Gone);
-                }
-            },
-        };
-        self.loaded.lock().unwrap().insert(id.to_string(), etag.clone());
-        self.after_save(&[Written { id, etag: &etag, text, seen }])?;
-        Ok(Saved::Done)
+        let history = base
+            .and_then(|base| self.loaded.lock().unwrap().get(id).filter(|k| k.etag == base).map(|k| k.saves.clone()))
+            .unwrap_or_default();
+        let token = new_token();
+        let saves = with_save(&token, &history);
+        let (etag, text, saves, newer) =
+            match self.client.put_saving(&key, text.as_bytes(), condition, MARKDOWN, &saves)? {
+                Put::Done(etag) => (etag, text.to_string(), saves, false),
+                Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
+                    // This save is in there: its answer was lost, the retry ran
+                    // into it, and maybe others have saved on top since. Or
+                    // someone else made the very same change. Either way, done.
+                    Get::Found(object)
+                        if !object.body.is_empty()
+                            && (includes(&object.saves, &token) || object.body == text.as_bytes()) =>
+                    {
+                        let newer = object.body != text.as_bytes();
+                        let current =
+                            String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
+                        (object.etag, current, object.saves, newer)
+                    }
+                    Get::Found(object) if !object.body.is_empty() => {
+                        let text = String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
+                        let known = Known { etag: object.etag.clone(), saves: object.saves };
+                        self.loaded.lock().unwrap().insert(id.to_string(), known);
+                        return Ok(Saved::Changed { text, etag: object.etag });
+                    }
+                    _ => {
+                        self.drop_pending(&[id])?;
+                        return Ok(Saved::Gone);
+                    }
+                },
+            };
+        let known = Known { etag: etag.clone(), saves: saves.clone() };
+        self.loaded.lock().unwrap().insert(id.to_string(), known);
+        self.after_save(&[Written { id, etag: &etag, text: &text, saves: &saves, seen }])?;
+        Ok(Saved::Done(newer.then_some(text)))
     }
 
     /// The caller gave up on saving `id` (nothing left to change).
@@ -616,72 +768,138 @@ impl Remote {
     /// Reserve IDs for new issues by writing an empty object (a tombstone) at
     /// each, so no one else can take them.
     pub fn reserve(&self, ids: &[String]) -> Result<Reserved> {
-        let results =
-            in_parallel(ids, |id| (id.clone(), self.client.put(&self.issue_key(id), b"", Condition::Create, MARKDOWN)));
+        let results = in_parallel(ids, |id| -> Result<Option<String>> {
+            let key = self.issue_key(id);
+            let token = new_token();
+            Ok(match self.client.put_saving(&key, b"", Condition::Create, MARKDOWN, &token)? {
+                Put::Done(etag) => Some(etag),
+                // Taken, unless it was this very reservation whose answer was
+                // lost.
+                Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
+                    Get::Found(object) if includes(&object.saves, &token) => Some(object.etag),
+                    _ => None,
+                },
+            })
+        });
         let mut reserved = Vec::new();
         let mut taken = Vec::new();
-        for (id, result) in results {
+        for (id, result) in ids.iter().zip(results) {
             match result? {
-                Put::Done(etag) => reserved.push((id, etag)),
-                Put::PreconditionFailed => taken.push(id),
+                Some(etag) => reserved.push((id.clone(), etag)),
+                None => taken.push(id.clone()),
             }
         }
         Ok(Reserved { reserved, taken })
     }
 
     /// Fill in reserved IDs: `(id, text, the reservation's etag)` each. Every
-    /// issue is written before any is announced, in one log entry.
+    /// issue is written before any is announced, in one log entry. If any
+    /// can't be written, the others are emptied again, so that trying again
+    /// doesn't create them twice.
     pub fn fill(&self, items: &[(String, String, String)]) -> Result<()> {
         let ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
         self.add_pending(&ids)?;
-        let results = in_parallel(items, |(id, text, reservation)| {
+        let results = in_parallel(items, |(id, text, reservation)| -> Result<Known> {
             let key = self.issue_key(id);
-            let etag = match self.client.put(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN)? {
-                Put::Done(etag) => etag,
-                Put::PreconditionFailed => match self.client.get(&key, None)? {
-                    Get::Found(object) if object.body == text.as_bytes() => object.etag,
+            let token = new_token();
+            let saves = with_save(&token, "");
+            match self.client.put_saving(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN, &saves)? {
+                Put::Done(etag) => Ok(Known { etag, saves }),
+                Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
+                    Get::Found(object) if includes(&object.saves, &token) || object.body == text.as_bytes() => {
+                        Ok(Known { etag: object.etag, saves: object.saves })
+                    }
                     _ => bail!("{id} changed while it was being created, so it wasn't written"),
                 },
-            };
-            Ok(etag)
+            }
         });
-        let mut etags = Vec::with_capacity(items.len());
-        for result in results {
-            etags.push(result?);
+        let mut landed = Vec::with_capacity(items.len());
+        let mut first_error = None;
+        for (item, result) in items.iter().zip(results) {
+            match result {
+                Ok(known) => landed.push((item, known)),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
         }
-        let written: Vec<Written> =
-            items.iter().zip(&etags).map(|((id, text, _), etag)| Written { id, etag, text, seen: &[] }).collect();
-        self.after_save(&written)
+        let Some(error) = first_error else {
+            let written: Vec<Written> = landed
+                .iter()
+                .map(|((id, text, _), k)| Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] })
+                .collect();
+            return self.after_save(&written);
+        };
+
+        // All or nothing: empty the ones that were written.
+        let undone = in_parallel(&landed, |((id, _, _), k)| {
+            self.client.put(&self.issue_key(id), b"", Condition::Match(&k.etag), MARKDOWN)
+        });
+        let mut kept = Vec::new();
+        let mut emptied = String::new();
+        for (((id, text, _), k), result) in landed.iter().zip(undone) {
+            match result {
+                Ok(Put::Done(etag)) => emptied.push_str(&format!("{id} {etag}\n")),
+                _ => kept.push(Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] }),
+            }
+        }
+        if !emptied.is_empty() {
+            // Only in case another copy listed them in the moment they were
+            // there; best effort.
+            let _ = self.append_log(&emptied, self.read_state().seq);
+        }
+        self.after_save(&kept)?;
+        self.drop_pending(&ids)?;
+        if kept.is_empty() {
+            return Err(error.context("couldn't create the new issues, so none of them were saved"));
+        }
+        let names: Vec<&str> = kept.iter().map(|w| w.id).collect();
+        Err(error.context(format!("couldn't create every new issue, but these were saved: {}", names.join(", "))))
     }
 
     /// Copy issues into the store, each only if its ID is free.
     pub fn upload(&self, items: &[(String, String)]) -> Result<Uploaded> {
+        enum Outcome {
+            Copied(String, Known),
+            Already,
+            Clashed,
+        }
         let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
         self.add_pending(&ids)?;
-        let results = in_parallel(items, |(id, text)| -> Result<Result<String, bool>> {
+        let results = in_parallel(items, |(id, text)| -> Result<Outcome> {
             let key = self.issue_key(id);
-            Ok(match self.client.put(&key, text.as_bytes(), Condition::Create, MARKDOWN)? {
-                Put::Done(etag) => Ok(etag),
-                Put::PreconditionFailed => match self.client.get(&key, None)? {
-                    Get::Found(object) => Err(object.body == text.as_bytes()),
-                    _ => Err(false),
+            let token = new_token();
+            let saves = with_save(&token, "");
+            Ok(match self.client.put_saving(&key, text.as_bytes(), Condition::Create, MARKDOWN, &saves)? {
+                Put::Done(etag) => Outcome::Copied(text.clone(), Known { etag, saves }),
+                Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
+                    // This very upload, whose answer was lost.
+                    Get::Found(object) if includes(&object.saves, &token) => Outcome::Copied(
+                        String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?,
+                        Known { etag: object.etag, saves: object.saves },
+                    ),
+                    Get::Found(object) if object.body == text.as_bytes() => Outcome::Already,
+                    Get::Found(_) => Outcome::Clashed,
+                    _ => bail!("{} was too busy to take {id}\nhint: run the same command again", self.host),
                 },
             })
         });
         let mut outcome = Uploaded::default();
-        let mut etags = Vec::new();
-        for ((id, text), result) in items.iter().zip(results) {
+        let mut copied = Vec::new();
+        for ((id, _), result) in items.iter().zip(results) {
             match result? {
-                Ok(etag) => {
+                Outcome::Copied(text, known) => {
                     outcome.copied.push(id.clone());
-                    etags.push((id, text, etag));
+                    copied.push((id, text, known));
                 }
-                Err(true) => outcome.already.push(id.clone()),
-                Err(false) => outcome.clashed.push(id.clone()),
+                Outcome::Already => outcome.already.push(id.clone()),
+                Outcome::Clashed => outcome.clashed.push(id.clone()),
             }
         }
-        let written: Vec<Written> =
-            etags.iter().map(|(id, text, etag)| Written { id, etag, text, seen: &[] }).collect();
+        let written: Vec<Written> = copied
+            .iter()
+            .map(|(id, text, k)| Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] })
+            .collect();
         self.after_save(&written)?;
         let skipped: Vec<&str> = outcome.already.iter().chain(&outcome.clashed).map(String::as_str).collect();
         self.drop_pending(&skipped)?;
@@ -694,22 +912,24 @@ impl Remote {
         if written.is_empty() {
             return Ok(());
         }
+        let mut unsure = Vec::new();
         {
             let held = self.lock(true)?;
             let mut etags = self.read_etags();
             for w in written {
-                // The copy only ever moves forward. If it already holds a
-                // version this save never saw, another command on this
-                // machine fetched it after this save landed, so it's this
-                // save or newer, and it stays.
-                let current = etags.get(w.id);
-                if current.is_none_or(|c| w.seen.contains(c)) {
-                    self.write_copy(w.id, w.text.as_bytes(), None)?;
-                    etags.insert(w.id.to_string(), w.etag.to_string());
+                match etags.get(w.id) {
+                    Some(current) if current.etag == w.etag => {}
+                    // The copy holds a version this save never saw: another
+                    // command here fetched or saved it. It may be older or
+                    // newer than this save, so ask the store below.
+                    Some(current) if !w.seen.contains(&current.etag) => unsure.push((w.id.to_string(), None)),
+                    _ => {
+                        self.write_copy(w.id, w.text.as_bytes(), None)?;
+                        etags.insert(w.id.to_string(), Known { etag: w.etag.to_string(), saves: w.saves.to_string() });
+                    }
                 }
             }
-            self.write_etags(&etags)?;
-            drop(held);
+            self.write_etags(&held, &etags)?;
         }
         let lines: String = written.iter().map(|w| format!("{} {}\n", w.id, w.etag)).collect();
         let ids: Vec<&str> = written.iter().map(|w| w.id).collect();
@@ -719,6 +939,11 @@ impl Remote {
                 "warning: saved, but couldn't add the change to the log ({e:#}), so other copies may take a few \
                  minutes to see it"
             ),
+        }
+        if !unsure.is_empty() {
+            // Best effort: the log entry just written fixes it next time.
+            let fetched = self.fetch(unsure);
+            let _ = self.commit(fetched, 0, false);
         }
         Ok(())
     }
@@ -736,6 +961,10 @@ impl Remote {
                     }
                     return Ok(seq);
                 }
+                // Someone else is writing this number right now, and it isn't
+                // known yet whether they'll get it. Moving on could leave a
+                // hole, so try it again.
+                Put::Busy => {}
                 Put::PreconditionFailed => {
                     // Taken. After a few in a row, jump to the end of the log
                     // rather than walking it one number at a time.
@@ -777,23 +1006,35 @@ impl Remote {
         write_atomic(&self.dir.join("state"), &serde_json::to_vec_pretty(state)?)
     }
 
-    /// Each copied issue's ETag. Missing or unreadable means none.
-    fn read_etags(&self) -> HashMap<String, String> {
+    /// Which version each copy is: `<id> <etag> [<saves>]` lines in the
+    /// `etags` file. Missing or unreadable means none. It's always replaced
+    /// whole, so reading it without the lock is safe.
+    fn read_etags(&self) -> HashMap<String, Known> {
         let text = fs::read_to_string(self.dir.join("etags")).unwrap_or_default();
-        text.lines()
-            .filter_map(|line| line.split_once(' '))
-            .map(|(id, etag)| (id.to_string(), etag.to_string()))
-            .collect()
+        text.lines().filter_map(parse_known).map(|(id, known)| (id.to_string(), known)).collect()
     }
 
-    fn write_etags(&self, etags: &HashMap<String, String>) -> Result<()> {
-        let mut lines: Vec<(&String, &String)> = etags.iter().collect();
-        lines.sort_unstable();
-        let mut text = String::with_capacity(lines.len() * 48);
-        for (id, etag) in lines {
+    /// Which version one copy is, without reading every line into a map.
+    fn read_known(&self, id: &str) -> Option<Known> {
+        let text = fs::read_to_string(self.dir.join("etags")).ok()?;
+        text.lines()
+            .filter(|line| line.len() > id.len() && line.starts_with(id) && line.as_bytes()[id.len()] == b' ')
+            .find_map(parse_known)
+            .map(|(_, known)| known)
+    }
+
+    fn write_etags(&self, _held: &Held, etags: &HashMap<String, Known>) -> Result<()> {
+        let mut lines: Vec<(&String, &Known)> = etags.iter().collect();
+        lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut text = String::with_capacity(lines.len() * 64);
+        for (id, known) in lines {
             text.push_str(id);
             text.push(' ');
-            text.push_str(etag);
+            text.push_str(&known.etag);
+            if !known.saves.is_empty() {
+                text.push(' ');
+                text.push_str(&known.saves);
+            }
             text.push('\n');
         }
         write_atomic(&self.dir.join("etags"), text.as_bytes())
@@ -854,14 +1095,10 @@ impl Remote {
     }
 
     /// Announce saves whose command never got to, so other copies hear about
-    /// them.
-    fn flush_pending(&self, _held: &Held, state: &State) -> Result<()> {
-        let pending = self.read_pending();
-        if pending.is_empty() {
-            return Ok(());
-        }
+    /// them. Two commands may both do this, which only costs a spare entry.
+    fn flush_pending(&self, seq: u64) -> Result<()> {
         let cutoff = Timestamp::now().as_second() - PENDING_PATIENCE.as_secs() as i64;
-        let (stale, fresh): (Vec<_>, Vec<_>) = pending.into_iter().partition(|(_, _, at)| *at < cutoff);
+        let stale: Vec<_> = self.read_pending().into_iter().filter(|(_, _, at)| *at < cutoff).collect();
         if stale.is_empty() {
             return Ok(());
         }
@@ -869,8 +1106,11 @@ impl Remote {
         ids.sort_unstable();
         ids.dedup();
         let lines: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        self.append_log(&lines, state.seq)?;
-        self.write_pending(&fresh)
+        self.append_log(&lines, seq)?;
+        let _held = self.lock(true)?;
+        let mut pending = self.read_pending();
+        pending.retain(|p| !stale.contains(p));
+        self.write_pending(&pending)
     }
 
     /// Delete the local copy and everything about it.
@@ -882,6 +1122,9 @@ impl Remote {
         for file in ["etags", "pending", "state"] {
             let _ = fs::remove_file(self.dir.join(file));
         }
+        // The index describes the old copies. It would notice they changed,
+        // but it's cheaper to rebuild than to second-guess.
+        let _ = fs::remove_file(self.root.join(".cache").join("index"));
         self.loaded.lock().unwrap().clear();
         Ok(())
     }
@@ -944,6 +1187,44 @@ impl Remote {
 struct LogEntry {
     seq: u64,
     last_modified: Option<Timestamp>,
+}
+
+/// A hole in the log just before `after` has been there long enough that
+/// whoever took the number has given up. Measured on the service's clock, or
+/// this one's if it didn't say; with no time on the entry, assume so.
+fn hole_is_old(after: &LogEntry, date: Option<Timestamp>) -> bool {
+    let now = date.unwrap_or_else(Timestamp::now);
+    after.last_modified.is_none_or(|then| now.as_second() - then.as_second() > HOLE_PATIENCE.as_secs() as i64)
+}
+
+/// One line of the `etags` file.
+fn parse_known(line: &str) -> Option<(&str, Known)> {
+    let mut parts = line.split(' ');
+    let id = parts.next().filter(|id| !id.is_empty())?;
+    let etag = parts.next().filter(|etag| !etag.is_empty())?.to_string();
+    let saves = parts.next().unwrap_or_default().to_string();
+    Some((id, Known { etag, saves }))
+}
+
+/// A random name for one save, for its version's history.
+fn new_token() -> String {
+    (0..12)
+        .map(|_| {
+            let n = fastrand::u8(0..36);
+            if n < 10 { (b'0' + n) as char } else { (b'a' + n - 10) as char }
+        })
+        .collect()
+}
+
+/// The history of a version saved by `token` on top of one with `history`.
+fn with_save(token: &str, history: &str) -> String {
+    let older = history.split(',').filter(|t| !t.is_empty() && *t != token).take(HISTORY - 1);
+    std::iter::once(token).chain(older).collect::<Vec<_>>().join(",")
+}
+
+/// Does a version's history include the save named `token`?
+fn includes(history: &str, token: &str) -> bool {
+    history.split(',').any(|t| t == token)
 }
 
 /// The issues a log entry names: `<id> <etag>` or just `<id>` per line.
@@ -1116,6 +1397,72 @@ mod tests {
         assert!(!store.update(&mut loaded, close).unwrap());
         assert_eq!(loaded.status(), Status::Closed);
         assert!(!store.root.join(".cache/remote/pending").exists());
+    }
+
+    fn credentials() -> s3::Credentials {
+        s3::Credentials { access_key: "test".into(), secret_key: "test".into(), session_token: None }
+    }
+
+    #[test]
+    fn a_save_never_leaves_the_copy_older_than_itself() {
+        let s3 = FakeS3::start();
+        let (dir, store) = project(&s3);
+        let mut x = issue(&store, "t-1", &[]);
+        store.create(&mut x).unwrap();
+        // Two commands on this machine, both with the first version loaded.
+        let root = dir.path().join(".ledger");
+        let config =
+            Config { store: Some("s3://test-bucket/p".into()), endpoint: Some(s3.endpoint()), ..Config::default() };
+        let a = Remote::connect_with(&root, &config, credentials()).unwrap();
+        let b = Remote::connect_with(&root, &config, credentials()).unwrap();
+        let path = store.issues_dir().join("t-1.md");
+        let (mut ours_a, mut ours_b) = (a.load(&path).unwrap(), b.load(&path).unwrap());
+        let first = a.loaded_version("t-1").unwrap();
+        // A saves. Then another machine saves on top of that.
+        ours_a.add_note("2026-11-21T00:00:00Z", "from A");
+        let saved = a.put_issue("t-1", &ours_a.to_file_string(), Some(&first), std::slice::from_ref(&first));
+        assert!(matches!(saved.unwrap(), Saved::Done(None)));
+        s3.put("p/issues/t-1.md", ours_a.to_file_string().replace("priority: 2", "priority: 1").as_bytes());
+        // B runs into that, and saves on top of it. The copy here was A's
+        // version, which B never saw; it must end up as B's.
+        ours_b.add_note("2026-11-21T00:00:01Z", "from B");
+        let Saved::Changed { text, etag } =
+            b.put_issue("t-1", &ours_b.to_file_string(), Some(&first), std::slice::from_ref(&first)).unwrap()
+        else {
+            panic!("B should have run into the other machine's save");
+        };
+        let mut fresh = Issue::parse(&text, path.clone(), None).unwrap();
+        fresh.add_note("2026-11-21T00:00:01Z", "from B");
+        let mine = fresh.to_file_string();
+        assert!(matches!(b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()]).unwrap(), Saved::Done(None)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn the_region_is_not_part_of_what_the_copy_is_of() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = |region: &str| {
+            let config = Config {
+                store: Some("s3://my-bucket/issues".into()),
+                region: Some(region.into()),
+                ..Config::default()
+            };
+            Remote::connect_with(dir.path(), &config, credentials()).unwrap().source
+        };
+        assert_eq!(source("us-east-1"), source("eu-west-2"));
+    }
+
+    #[test]
+    fn histories_name_the_latest_saves() {
+        let mut history = String::new();
+        for n in 0..40 {
+            history = with_save(&format!("s{n}"), &history);
+        }
+        assert!(history.starts_with("s39,s38,"));
+        assert_eq!(history.split(',').count(), HISTORY);
+        assert!(includes(&history, "s24") && !includes(&history, "s23") && !includes(&history, "s3"));
+        assert_eq!(parse_known("t-1 abc s1,s2"), Some(("t-1", Known { etag: "abc".into(), saves: "s1,s2".into() })));
+        assert_eq!(parse_known("t-1 abc"), Some(("t-1", Known { etag: "abc".into(), saves: String::new() })));
     }
 
     #[test]

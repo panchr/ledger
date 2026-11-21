@@ -7,12 +7,13 @@
 //! aren't checked (the signing code has its own tests against AWS's examples).
 //!
 //! Faults can be switched on to see how ledger copes: a service that ignores
-//! conditional headers, or one whose answers to writes get lost.
+//! conditional headers, answers to writes that get lost, writes that fail,
+//! and slow requests.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -23,6 +24,8 @@ pub struct Object {
     pub body: Vec<u8>,
     pub etag: String,
     pub modified: SystemTime,
+    /// The `x-amz-meta-ledger-saves` metadata.
+    pub saves: Option<String>,
 }
 
 #[derive(Default)]
@@ -34,6 +37,16 @@ pub struct Shared {
     /// then hang up instead of answering.
     pub lose_answers: AtomicUsize,
     pub lose_match: Mutex<String>,
+    /// How long to keep a lost answer's connection open before hanging up,
+    /// like a request that times out.
+    pub lose_after_ms: AtomicU64,
+    /// When on, let `writes_left` more non-empty issue writes through, then
+    /// answer every one with a 500.
+    pub fail_writes: AtomicBool,
+    pub writes_left: AtomicUsize,
+    /// Hold the next `stall_next` requests for `stall_ms` each.
+    pub stall_next: AtomicUsize,
+    pub stall_ms: AtomicU64,
     /// Refuse every connection, like a network that's down.
     pub offline: AtomicBool,
     /// Requests handled, for checking how chatty a command is.
@@ -79,7 +92,7 @@ impl FakeS3 {
 
     /// Write an object directly, as if someone used another tool.
     pub fn put(&self, key: &str, body: &[u8]) {
-        let object = Object { body: body.to_vec(), etag: etag(body), modified: SystemTime::now() };
+        let object = Object { body: body.to_vec(), etag: etag(body), modified: SystemTime::now(), saves: None };
         self.shared.objects.lock().unwrap().insert(key.to_string(), object);
     }
 
@@ -155,16 +168,21 @@ fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         .collect();
     let request = Request { method: method.to_string(), path: decode(path), query, headers, body };
     shared.requests.fetch_add(1, Ordering::SeqCst);
+    if take_one(&shared.stall_next) {
+        std::thread::sleep(Duration::from_millis(shared.stall_ms.load(Ordering::SeqCst)));
+    }
     let (status, extra, body, lose) = respond(&request, shared);
     if status == 412 {
         shared.conflicts.fetch_add(1, Ordering::SeqCst);
     }
     if lose {
+        std::thread::sleep(Duration::from_millis(shared.lose_after_ms.load(Ordering::SeqCst)));
         return Ok(());
     }
     let mut out = stream;
     let reason = match status {
         200 => "OK",
+        500 => "Internal Server Error",
         204 => "No Content",
         304 => "Not Modified",
         404 => "Not Found",
@@ -235,10 +253,13 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
         "GET" => match objects.get(key) {
             None => (404, vec![], b"<Error><Code>NoSuchKey</Code></Error>".to_vec(), false),
             Some(object) => {
-                let headers = vec![
+                let mut headers = vec![
                     ("ETag".to_string(), format!("\"{}\"", object.etag)),
                     ("Last-Modified".to_string(), http_date(object.modified)),
                 ];
+                if let Some(saves) = &object.saves {
+                    headers.push(("x-amz-meta-ledger-saves".to_string(), saves.clone()));
+                }
                 if request.headers.get("if-none-match").is_some_and(|v| unquote(v) == object.etag) {
                     (304, headers, vec![], false)
                 } else {
@@ -247,6 +268,13 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
             }
         },
         "PUT" => {
+            if shared.fail_writes.load(Ordering::SeqCst)
+                && key.contains("issues/")
+                && !request.body.is_empty()
+                && !take_one(&shared.writes_left)
+            {
+                return (500, vec![], b"<Error><Code>InternalError</Code></Error>".to_vec(), false);
+            }
             let existing = objects.get(key);
             if !ignore {
                 if request.headers.get("if-none-match").is_some_and(|v| v.trim() == "*") && existing.is_some() {
@@ -262,16 +290,15 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
                     }
                 }
             }
-            let object = Object { body: request.body.clone(), etag: etag(&request.body), modified: SystemTime::now() };
+            let object = Object {
+                body: request.body.clone(),
+                etag: etag(&request.body),
+                modified: SystemTime::now(),
+                saves: request.headers.get("x-amz-meta-ledger-saves").cloned(),
+            };
             let tag = object.etag.clone();
             objects.insert(key.to_string(), object);
-            // Every request holds the objects lock here, so a plain load and
-            // store can't race with another request.
-            let left = shared.lose_answers.load(Ordering::SeqCst);
-            let lose = left > 0 && key.contains(shared.lose_match.lock().unwrap().as_str());
-            if lose {
-                shared.lose_answers.store(left - 1, Ordering::SeqCst);
-            }
+            let lose = key.contains(shared.lose_match.lock().unwrap().as_str()) && take_one(&shared.lose_answers);
             (200, vec![("ETag".to_string(), format!("\"{tag}\""))], vec![], lose)
         }
         "DELETE" => {
@@ -280,6 +307,18 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
         }
         _ => (400, vec![], b"<Error><Code>BadRequest</Code></Error>".to_vec(), false),
     }
+}
+
+/// Take one from a counter, if it isn't zero yet.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut n = counter.load(Ordering::SeqCst);
+    while n > 0 {
+        match counter.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => n = now,
+        }
+    }
+    false
 }
 
 fn decode(text: &str) -> String {

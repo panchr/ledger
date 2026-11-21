@@ -384,3 +384,324 @@ fn a_hole_in_the_log_is_waited_out_then_skipped() {
     assert!(!m.run(&["list"]).contains(&id));
     assert!(m.run(&["closed"]).contains(&id));
 }
+
+// ------------------------------------------------- races found in review ----
+
+/// Start `ledger args` on `machine` in the background, with extra environment.
+fn start(machine: &Machine, list: &[&str], env: &[(&str, String)]) -> std::thread::JoinHandle<std::process::Output> {
+    let dir = machine.dir.path().to_path_buf();
+    let args = args(list);
+    let env: Vec<(String, String)> = env.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+    std::thread::spawn(move || {
+        let mut cmd = Command::cargo_bin("ledger").unwrap();
+        configure(&mut cmd, &dir);
+        cmd.envs(env).args(&args).output().unwrap()
+    })
+}
+
+/// An editor, as a shell script that runs `body` with the file as `$1`.
+fn editor(machine: &Machine, name: &str, body: &str) -> String {
+    let path = machine.dir.path().join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    format!("sh {}", path.display())
+}
+
+/// A project with local issues and no store yet.
+fn local_project(titles: &[&str]) -> (TempDir, Vec<String>) {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let ids = titles
+        .iter()
+        .map(|title| {
+            let mut cmd = Command::cargo_bin("ledger").unwrap();
+            configure(&mut cmd, dir.path());
+            let out = cmd.args(["create", title, "-q"]).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        })
+        .collect();
+    (dir, ids)
+}
+
+fn in_project(dir: &std::path::Path, list: &[&str]) -> std::process::Output {
+    let mut cmd = Command::cargo_bin("ledger").unwrap();
+    configure(&mut cmd, dir);
+    cmd.args(list).output().unwrap()
+}
+
+fn stored(s3: &FakeS3, id: &str) -> String {
+    String::from_utf8(s3.get(&format!("{PREFIX}issues/{id}.md")).unwrap().body).unwrap()
+}
+
+fn wait_for(path: &std::path::Path) {
+    for _ in 0..400 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {}", path.display());
+}
+
+#[test]
+fn a_lost_answer_is_recognised_even_after_someone_else_saves() {
+    let s3 = FakeS3::start();
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    let id = a.create("Flaky network");
+    b.run(&["list"]);
+    // A's note lands, but its answer takes a while to fail, as a timeout
+    // would. Meanwhile B closes the issue on top of A's version.
+    s3.shared.lose_after_ms.store(2000, Ordering::SeqCst);
+    s3.lose_answers(1, &format!("issues/{id}"));
+    let note = start(&a, &["note", &id, "only once"], &[]);
+    std::thread::sleep(Duration::from_millis(700));
+    b.run(&["close", &id]);
+    let out = note.join().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = stored(&s3, &id);
+    assert_eq!(text.matches("only once").count(), 1, "the note was added twice:\n{text}");
+    assert!(text.contains("status: closed"));
+}
+
+#[test]
+fn a_lost_answer_on_an_edit_still_counts_as_saved() {
+    let s3 = FakeS3::start();
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    let id = a.create("Edit me");
+    b.run(&["list"]);
+    let visual = editor(&a, "editor.sh", r#"printf '\nMore detail.\n' >> "$1""#);
+    s3.shared.lose_after_ms.store(2000, Ordering::SeqCst);
+    s3.lose_answers(1, &format!("issues/{id}"));
+    let edit = start(&a, &["edit", &id], &[("VISUAL", visual)]);
+    std::thread::sleep(Duration::from_millis(700));
+    b.run(&["note", &id, "from b"]);
+    let out = edit.join().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Saved"));
+    let text = stored(&s3, &id);
+    assert_eq!(text.matches("More detail.").count(), 1, "{text}");
+    assert!(text.contains("from b"));
+}
+
+#[test]
+fn a_full_listing_never_skips_a_hole_that_is_still_filling() {
+    let s3 = FakeS3::start();
+    let (reader, writer) = (Machine::new(&s3), Machine::new(&s3));
+    let id = writer.create("Watched");
+    reader.run(&["list"]);
+    writer.run(&["list"]);
+    // Move the latest entry up one, leaving a fresh hole where it was, as if
+    // a client had just taken that number and not written it yet.
+    let other = writer.create("Something else");
+    let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
+    let body = s3.get(&two).unwrap().body;
+    s3.shared.objects.lock().unwrap().remove(&two);
+    s3.put(&three, &body);
+    // A full listing finds everything, but its cursor stops before the hole.
+    reader.run(&["sync"]);
+    assert!(reader.run(&["list"]).contains(&other));
+    // So when the writer's next entry fills the hole, the reader reads it.
+    writer.run(&["close", &id]);
+    assert!(s3.get(&two).is_some(), "the close should have filled the hole");
+    assert!(!reader.run(&["ready"]).contains(&id), "the reader missed the close");
+}
+
+#[test]
+fn a_half_failed_import_saves_nothing_and_can_run_again() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.run(&["list"]);
+    std::fs::write(
+        m.dir.path().join("plan.yaml"),
+        "- key: epic\n  title: Epic\n  children:\n    - key: a\n      title: A\n    - title: B\n      depends-on: [a]\n",
+    )
+    .unwrap();
+    // Two of the three issues are written, then the service fails.
+    s3.shared.writes_left.store(2, Ordering::SeqCst);
+    s3.shared.fail_writes.store(true, Ordering::SeqCst);
+    m.cmd()
+        .args(["import", "plan.yaml"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("none of them were saved"));
+    s3.shared.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(m.run(&["list"]).lines().count(), 0, "the failed import left issues behind");
+    m.run(&["import", "plan.yaml"]);
+    let mut titles: Vec<String> = s3
+        .keys(&format!("{PREFIX}issues/"))
+        .iter()
+        .filter_map(|key| {
+            String::from_utf8(s3.get(key).unwrap().body)
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("# "))
+                .map(String::from)
+        })
+        .collect();
+    titles.sort();
+    assert_eq!(titles, ["# A", "# B", "# Epic"]);
+}
+
+#[test]
+fn init_again_finishes_copying_after_a_failure() {
+    let s3 = FakeS3::start();
+    let (dir, ids) = local_project(&["One", "Two", "Three"]);
+    let url = format!("s3://test-bucket/{PREFIX}");
+    s3.shared.writes_left.store(1, Ordering::SeqCst);
+    s3.shared.fail_writes.store(true, Ordering::SeqCst);
+    assert!(!in_project(dir.path(), &["init", "--store", &url, "--endpoint", &s3.endpoint()]).status.success());
+    s3.shared.fail_writes.store(false, Ordering::SeqCst);
+    let again = in_project(dir.path(), &["init", "--store", &url, "--endpoint", &s3.endpoint()]);
+    assert!(again.status.success(), "{}", String::from_utf8_lossy(&again.stderr));
+    let out = String::from_utf8_lossy(&again.stdout);
+    assert!(out.contains("Already keeping issues") && out.contains("Copied 2 issues"), "{out}");
+    for id in &ids {
+        assert!(s3.get(&format!("{PREFIX}issues/{id}.md")).is_some(), "{id} never reached the store");
+    }
+}
+
+#[test]
+fn init_with_a_lost_answer_still_announces_the_issue() {
+    let s3 = FakeS3::start();
+    let other = Machine::new(&s3);
+    other.create("Seed");
+    let (dir, ids) = local_project(&["Migrated"]);
+    s3.lose_answers(1, &format!("issues/{}", ids[0]));
+    let out = in_project(
+        dir.path(),
+        &["init", "--store", &format!("s3://test-bucket/{PREFIX}"), "--endpoint", &s3.endpoint()],
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("Copied 1 issue"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let here = String::from_utf8(in_project(dir.path(), &["list"]).stdout).unwrap();
+    assert!(here.contains(&ids[0]), "missing here:\n{here}");
+    assert!(other.run(&["list"]).contains(&ids[0]), "the other machine never heard of it");
+}
+
+#[test]
+fn two_edits_at_once_on_one_machine_both_count() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    let id = m.create("Edit me twice");
+    let mark = |name: &str| m.dir.path().join(name);
+    // Editor 1 saves `priority: 0`, then stays open until editor 2 is open.
+    let one = editor(
+        &m,
+        "one.sh",
+        &format!(
+            "sed -i 's/^priority: 2$/priority: 0/' \"$1\"\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done",
+            mark("one-saved").display(),
+            mark("two-open").display()
+        ),
+    );
+    // Editor 2 opens the issue, waits for editor 1 to close, then saves a
+    // new assignee.
+    let two = editor(
+        &m,
+        "two.sh",
+        &format!(
+            "c=$(cat \"$1\")\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nprintf '%s\\n' \"$c\" | sed 's/^assignee: Tester$/assignee: Bee/' > \"$1\"",
+            mark("two-open").display(),
+            mark("one-closed").display()
+        ),
+    );
+    let first = start(&m, &["edit", &id], &[("VISUAL", one)]);
+    wait_for(&mark("one-saved"));
+    let second = start(&m, &["edit", &id], &[("VISUAL", two)]);
+    let first = first.join().unwrap();
+    std::fs::write(mark("one-closed"), "").unwrap();
+    let second = second.join().unwrap();
+    assert!(first.status.success() && second.status.success());
+    let text = stored(&s3, &id);
+    assert!(text.contains("priority: 0") && text.contains("assignee: Bee"), "an edit was lost:\n{text}");
+}
+
+#[test]
+fn an_edit_kept_after_a_failure_survives_the_next_edit() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    let id = m.create("Keep my edit");
+    // A careful rewrite, with broken frontmatter by mistake.
+    let broken = editor(
+        &m,
+        "broken.sh",
+        r#"sed -i -e 's/^# Keep my edit$/# A careful rewrite/' -e 's/^deps: \[\]$/deps: [/' "$1""#,
+    );
+    m.cmd()
+        .env("VISUAL", broken)
+        .args(["edit", &id])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("your edit is in"));
+    // Open it again, change nothing.
+    let out = m.cmd().env("VISUAL", "true").args(["edit", &id]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("holds another edit"));
+    let cache = m.dir.path().join(".ledger/.cache");
+    let kept: Vec<String> = std::fs::read_dir(cache)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().unwrap().to_str().unwrap().starts_with(&format!("edit-{id}-")))
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].contains("A careful rewrite"), "the kept edit was overwritten");
+}
+
+#[test]
+fn sync_counts_each_removed_issue_once() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.create("Stays");
+    for n in 0..3 {
+        let id = m.create(&format!("Gone {n}"));
+        s3.shared.objects.lock().unwrap().remove(&format!("{PREFIX}issues/{id}.md"));
+    }
+    let out = m.run(&["sync"]);
+    assert!(out.contains("removed 3 "), "{out}");
+}
+
+#[test]
+fn a_slow_request_never_holds_up_other_commands() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    let id = m.create("Shown quickly");
+    m.run(&["list"]);
+    s3.shared.stall_ms.store(3000, Ordering::SeqCst);
+    s3.shared.stall_next.store(1, Ordering::SeqCst);
+    let slow = start(&m, &["list"], &[]);
+    std::thread::sleep(Duration::from_millis(400));
+    let began = std::time::Instant::now();
+    m.run(&["show", &id]);
+    let took = began.elapsed();
+    assert!(slow.join().unwrap().status.success());
+    assert!(took < Duration::from_millis(1500), "`show` waited {took:?} for another command's request");
+}
+
+#[test]
+fn a_wrong_store_in_the_config_keeps_the_copy() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    let id = m.create("Still here");
+    let config = m.dir.path().join(".ledger/config.yaml");
+    let good = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, good.replace(&s3.endpoint(), "http://127.0.0.1:1")).unwrap();
+    m.cmd().args(["list"]).assert().failure();
+    // Put the right one back, and go offline: the copy is still there.
+    std::fs::write(&config, &good).unwrap();
+    s3.shared.offline.store(true, Ordering::SeqCst);
+    m.cmd().args(["show", &id]).assert().success();
+}
+
+#[test]
+fn a_cut_short_copy_is_fetched_again() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    let id = m.create("Torn");
+    std::fs::write(m.dir.path().join(format!(".ledger/.cache/remote/issues/{id}.md")), "").unwrap();
+    assert!(m.run(&["sync"]).contains("Fetched 1"));
+    assert!(m.run(&["show", &id]).contains("Torn"));
+}

@@ -153,6 +153,10 @@ impl Endpoint {
     }
 }
 
+/// The metadata header that carries which saves an object's history
+/// includes (see `remote.rs`).
+pub const SAVES_HEADER: &str = "x-amz-meta-ledger-saves";
+
 /// An object's contents and version.
 #[derive(Debug)]
 pub struct Object {
@@ -160,6 +164,8 @@ pub struct Object {
     /// The ETag, without quotes.
     pub etag: String,
     pub last_modified: Option<Timestamp>,
+    /// The `SAVES_HEADER` metadata, or empty.
+    pub saves: String,
 }
 
 #[derive(Debug)]
@@ -188,6 +194,9 @@ pub enum Put {
     /// The condition didn't hold: something is there already, or it's a
     /// different version than the caller expected.
     PreconditionFailed,
+    /// Another conditional write to the same key was still in flight after
+    /// every retry (409), so it's not known yet whether the condition holds.
+    Busy,
 }
 
 /// One object from a listing.
@@ -243,6 +252,7 @@ struct Response {
     last_modified: Option<Timestamp>,
     date: Option<Timestamp>,
     bucket_region: Option<String>,
+    saves: Option<String>,
     body: Vec<u8>,
 }
 
@@ -273,6 +283,7 @@ impl Client {
             200 => Ok(Get::Found(Object {
                 etag: r.etag.ok_or_else(|| anyhow!("{} answered without an ETag for {key}", self.endpoint.host))?,
                 last_modified: r.last_modified,
+                saves: r.saves.unwrap_or_default(),
                 body: r.body,
             })),
             304 => Ok(Get::NotModified),
@@ -283,7 +294,23 @@ impl Client {
 
     /// Write an object, if `condition` holds.
     pub fn put(&self, key: &str, body: &[u8], condition: Condition, content_type: &str) -> Result<Put> {
+        self.put_saving(key, body, condition, content_type, "")
+    }
+
+    /// Write an object, if `condition` holds, with `saves` as its
+    /// `SAVES_HEADER` metadata.
+    pub fn put_saving(
+        &self,
+        key: &str,
+        body: &[u8],
+        condition: Condition,
+        content_type: &str,
+        saves: &str,
+    ) -> Result<Put> {
         let mut headers = vec![("content-type", content_type.to_string())];
+        if !saves.is_empty() {
+            headers.push((SAVES_HEADER, saves.to_string()));
+        }
         match condition {
             Condition::Any => {}
             Condition::Create => headers.push(("if-none-match", "*".into())),
@@ -294,11 +321,11 @@ impl Client {
             200 | 201 => Ok(Put::Done(
                 r.etag.ok_or_else(|| anyhow!("{} answered without an ETag for {key}", self.endpoint.host))?,
             )),
-            // 412: the condition failed. 409: another conditional write to the
-            // same key was still running after every retry; the caller treats
-            // it the same way, by looking at what's there now. 404: `If-Match`
-            // on an object that isn't there (some services say 412).
-            412 | 409 => Ok(Put::PreconditionFailed),
+            // 412: the condition failed. 404: `If-Match` on an object that
+            // isn't there (some services say 412). 409: another conditional
+            // write to the same key was still running after every retry.
+            412 => Ok(Put::PreconditionFailed),
+            409 => Ok(Put::Busy),
             404 if matches!(condition, Condition::Match(_)) && error_code(&r.body).as_deref() == Some("NoSuchKey") => {
                 Ok(Put::PreconditionFailed)
             }
@@ -426,13 +453,14 @@ impl Client {
         let last_modified = header("last-modified").and_then(|d| parse_http_date(&d));
         let date = header("date").and_then(|d| parse_http_date(&d));
         let bucket_region = header("x-amz-bucket-region");
+        let saves = header(SAVES_HEADER);
         let status = response.status().as_u16();
         let body = if method == "HEAD" {
             Vec::new()
         } else {
             response.body_mut().with_config().limit(MAX_BODY).read_to_vec()?
         };
-        Ok(Response { status, etag, last_modified, date, bucket_region, body })
+        Ok(Response { status, etag, last_modified, date, bucket_region, saves, body })
     }
 
     /// Turn an error response into something a person can act on.
@@ -454,6 +482,17 @@ impl Client {
             );
         }
         match (r.status, code.as_str()) {
+            // Signatures include the time, so a clock that's far off makes
+            // every request fail. Reads can carry on from the copy.
+            (403, "RequestTimeTooSkewed") => anyhow::Error::new(Unreachable(format!(
+                "{} turned ledger down because this computer's clock is more than 15 minutes off",
+                self.endpoint.host
+            )))
+            .context(format!(
+                "{} turned ledger down because this computer's clock is more than 15 minutes off\n\
+                 hint: set the clock, or turn on setting it automatically, and try again",
+                self.endpoint.host
+            )),
             (403, "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "ExpiredToken" | "InvalidToken") => anyhow!(
                 "{} didn't accept your credentials ({detail})\n\
                  hint: check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or the AWS profile you're using",

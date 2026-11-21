@@ -7,7 +7,7 @@ use ledger::{cli, config, graph, issue, render, store, trace};
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
@@ -117,31 +117,38 @@ fn init(args: InitArgs) -> Result<()> {
         }
     };
     let mut config = config::Config::load(&root)?;
-    if let Some(existing) = &config.store {
-        if config::S3Url::parse(existing)? == url {
-            println!("Already keeping issues in {url}");
-            return Ok(());
-        }
-        bail!(
+    // Already set up? Then only copy over anything still here, in case an
+    // earlier `init` stopped partway through.
+    let already = match &config.store {
+        Some(existing) if config::S3Url::parse(existing)? == url => true,
+        Some(existing) => bail!(
             "this project already keeps its issues in {existing}\nhint: to move them, edit {} by hand",
             root.join(config::CONFIG_FILE).display()
-        );
-    }
-    config.store = Some(url.to_string());
-    config.endpoint = args.endpoint;
-    config.region = args.region;
+        ),
+        None => {
+            config.store = Some(url.to_string());
+            config.endpoint = args.endpoint;
+            config.region = args.region;
+            false
+        }
+    };
 
     // Connect and check the service before saving the config, so a typo
     // doesn't leave behind a config that breaks every command.
     let remote = ledger::remote::Remote::connect(&root, &config)?;
     remote.sync(true)?;
-    config.save(&root)?;
-    println!("Now keeping issues in {url}");
+    if already {
+        println!("Already keeping issues in {url}");
+    } else {
+        config.save(&root)?;
+        println!("Now keeping issues in {url}");
+    }
 
     // Copy over any issues kept here until now, byte for byte.
     let local = Store::local(root.clone());
     let mut items = Vec::new();
-    for issue in local.load_all_files()?.list {
+    let here = if local.issues_dir().is_dir() { local.load_all_files()?.list } else { Vec::new() };
+    for issue in here {
         match std::fs::read_to_string(&issue.path) {
             Ok(text) => items.push((issue.id().to_string(), text)),
             Err(e) => eprintln!("{} couldn't read {}: {e}", yellow("warning:"), issue.path.display()),
@@ -167,7 +174,9 @@ fn init(args: InitArgs) -> Result<()> {
         }
         println!("{}", dim("The originals are still in .ledger/issues. Delete them once you've checked the store."));
     }
-    println!("{}", dim("Commit .ledger/config.yaml so everyone working here uses the same store."));
+    if !already {
+        println!("{}", dim("Commit .ledger/config.yaml so everyone working here uses the same store."));
+    }
     Ok(())
 }
 
@@ -578,11 +587,41 @@ fn edit(query: &str) -> Result<()> {
     // The file here is only a copy of what's in the store. Edit a scratch
     // copy, then save just what changed, on top of whatever is in the store
     // by then.
-    let base = store.load_path(&path)?;
+    let remote = store.remote().expect("checked above");
+    let (base, original) = remote.load_text(&path)?;
     let id = base.id().to_string();
-    let original = std::fs::read_to_string(&path)?;
-    let scratch = store.root.join(".cache").join(format!("edit-{id}.md"));
-    std::fs::write(&scratch, &original).with_context(|| format!("couldn't write {}", scratch.display()))?;
+    let cache = store.root.join(".cache");
+    // Every edit gets its own scratch file, so two at once (or one kept from
+    // an edit that failed) never overwrite each other.
+    let others = |except: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&cache) else { return Vec::new() };
+        entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p != except)
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.strip_prefix("edit-")
+                        .and_then(|n| n.strip_suffix(".md"))
+                        .and_then(|n| n.rsplit_once('-'))
+                        .is_some_and(|(of, _)| of == id)
+                })
+            })
+            .collect()
+    };
+    let (scratch, mut file) = loop {
+        let name = format!("edit-{id}-{:06x}.md", fastrand::u32(..0x1000000));
+        let candidate = cache.join(name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("couldn't write {}", candidate.display())),
+        }
+    };
+    file.write_all(original.as_bytes()).with_context(|| format!("couldn't write {}", scratch.display()))?;
+    drop(file);
+    for other in others(&scratch) {
+        eprintln!("{} {} holds another edit of {id} that hasn't been saved", yellow("note:"), other.display());
+    }
     run_editor(&scratch)?;
     let text = std::fs::read_to_string(&scratch)?;
     if text == original {

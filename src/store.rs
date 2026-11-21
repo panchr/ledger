@@ -255,7 +255,14 @@ impl Store {
         for _ in 0..MAX_SAVE_ATTEMPTS {
             let text = issue.to_file_string();
             match remote.put_issue(&id, &text, base.as_deref(), &seen)? {
-                Saved::Done => return Ok(true),
+                Saved::Done(newer) => {
+                    // The store already has a later version that includes
+                    // this change; show that one.
+                    if let Some(fresh) = newer.and_then(|text| Issue::parse(&text, issue.path.clone(), None).ok()) {
+                        *issue = fresh;
+                    }
+                    return Ok(true);
+                }
                 Saved::Changed { text, etag } => {
                     let mut fresh = Issue::parse(&text, issue.path.clone(), None)
                         .with_context(|| format!("someone else saved {id}, and ledger can't read their version"))?;
@@ -288,7 +295,7 @@ impl Store {
         for _ in 0..MAX_SAVE_ATTEMPTS {
             tried.insert(issue.id().to_string());
             match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[])? {
-                Saved::Done => return Ok(()),
+                Saved::Done(_) => return Ok(()),
                 Saved::Changed { .. } | Saved::Gone => {
                     remote.abandon(issue.id())?;
                     let id = self.new_id_avoiding(&tried);
@@ -550,6 +557,12 @@ fn stem(path: &Path) -> String {
 }
 
 pub(crate) fn load_file(path: &Path) -> Result<Issue> {
+    let (text, modified) = read_file(path)?;
+    Issue::parse(&text, path.to_path_buf(), modified)
+}
+
+/// An issue file's text and modified time.
+pub(crate) fn read_file(path: &Path) -> Result<(String, Option<std::time::SystemTime>)> {
     use std::io::Read;
     // One open, one fstat, one read: the metadata comes from the open handle
     // and also sizes the buffer, so there's no second lookup by path.
@@ -560,8 +573,7 @@ pub(crate) fn load_file(path: &Path) -> Result<Issue> {
         file.read_to_string(&mut text)?;
         Ok((text, meta.modified().ok()))
     };
-    let (text, modified) = read().with_context(|| format!("couldn't read {}", path.display()))?;
-    Issue::parse(&text, path.to_path_buf(), modified)
+    read().with_context(|| format!("couldn't read {}", path.display()))
 }
 
 /// Load what the index keeps (metadata and title) without reading the whole
