@@ -265,8 +265,13 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
             let object = Object { body: request.body.clone(), etag: etag(&request.body), modified: SystemTime::now() };
             let tag = object.etag.clone();
             objects.insert(key.to_string(), object);
-            let lose = key.contains(shared.lose_match.lock().unwrap().as_str())
-                && shared.lose_answers.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            // Every request holds the objects lock here, so a plain load and
+            // store can't race with another request.
+            let left = shared.lose_answers.load(Ordering::SeqCst);
+            let lose = left > 0 && key.contains(shared.lose_match.lock().unwrap().as_str());
+            if lose {
+                shared.lose_answers.store(left - 1, Ordering::SeqCst);
+            }
             (200, vec![("ETag".to_string(), format!("\"{tag}\""))], vec![], lose)
         }
         "DELETE" => {
