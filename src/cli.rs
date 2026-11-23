@@ -33,8 +33,9 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Start tracking issues in this project (creates .ledger/)
-    Init,
+    /// Start tracking issues in this project (creates .ledger/), here or in S3
+    #[command(after_help = INIT_HELP)]
+    Init(InitArgs),
 
     /// Create a new issue and print its ID
     #[command(visible_alias = "new")]
@@ -132,6 +133,9 @@ pub enum Command {
     /// Open an issue in your editor ($VISUAL or $EDITOR)
     Edit { id: String },
 
+    /// Check the whole S3 store for changes now, not just the change log
+    Sync,
+
     /// Create many issues at once from a YAML plan: epics, sub-issues,
     /// dependencies, notes (run with --help for the format)
     #[command(after_help = crate::import::SCHEMA_HELP)]
@@ -165,6 +169,36 @@ pub enum DepAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+const INIT_HELP: &str = "\
+With --store, issues live in an S3 bucket (or any service that speaks the S3 API
+and supports conditional writes) instead of .ledger/issues. Everyone whose
+config points at the same store shares the same issues. Every command reads
+from a local copy in .ledger/.cache, refreshed from the store first.
+
+The settings go in .ledger/config.yaml, which you should commit. Credentials
+don't: ledger reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or your AWS
+profile (AWS_PROFILE, or `profile:` in the config).
+
+Issues already in .ledger/issues are copied into the store.
+
+Examples:
+  ledger init --store s3://my-bucket/issues/web-app
+  ledger init --store s3://ledger --endpoint https://<account>.r2.cloudflarestorage.com --region auto
+  ledger init --store s3://ledger --endpoint http://localhost:9000    # MinIO";
+
+#[derive(Args)]
+pub struct InitArgs {
+    /// Keep issues in S3 instead, under this URL, like s3://my-bucket/issues
+    #[arg(long, value_name = "URL")]
+    pub store: Option<String>,
+    /// For S3-compatible services: the service's URL
+    #[arg(long, value_name = "URL", requires = "store")]
+    pub endpoint: Option<String>,
+    /// The bucket's region [default: AWS_REGION, your AWS profile's, or us-east-1]
+    #[arg(long, requires = "store")]
+    pub region: Option<String>,
 }
 
 #[derive(Args)]

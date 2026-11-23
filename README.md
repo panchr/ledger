@@ -77,7 +77,7 @@ ge9` finds `led-ge9d`.
 
 | Command | What it does |
 | --- | --- |
-| `init` | Start tracking issues in this project. |
+| `init` | Start tracking issues in this project. Add `--store s3://bucket/prefix` to keep them in S3 instead. |
 | `create [TITLE]` | Create an issue. See `ledger create --help` for type, priority, tags, and more. |
 | `show <ID>` | Everything about one issue: details, description, what blocks it, what it blocks. |
 | `list` (`ls`) | Open and in-progress issues. Add `--all` for closed ones, or `--status`. |
@@ -90,11 +90,12 @@ ge9` finds `led-ge9d`.
 | `undep <ID> <OTHER>` | Remove that dependency. |
 | `dep tree <ID>` | Draw everything an issue depends on. Add `--json` for a nested tree. |
 | `dep cycle` | Find dependency loops (exits with an error if there are any). Add `--json` for a list of loops. |
-| `link <ID> <ID>...` | Mark issues as related. Links always go both ways. |
+| `link <ID> <ID>...` | Mark issues as related. The link is saved on the first issue and shown on both. |
 | `unlink <ID> <ID>` | Remove a link. |
 | `note <ID> [TEXT]` | Add a timestamped note. Leave out the text to read from stdin. |
 | `edit <ID>` | Open the issue file in `$VISUAL` or `$EDITOR`. |
 | `import <FILE>` | Create many issues at once from a YAML plan. See below. |
+| `sync` | With issues in S3, check the whole store for changes now. See below. |
 
 Filters work on `list`, `ready`, `blocked`, and `closed`: `--assignee`, `--tag`
 (`-T`), and `--type`.
@@ -188,6 +189,50 @@ Reproduced on macOS.
 - ledger looks for `.ledger/` in the current folder and its parents. Set
   `LEDGER_DIR` to point somewhere else.
 
+### Keeping issues in S3
+
+Issues can live in an S3 bucket instead, so a team (or a fleet of agents)
+shares one set without committing them. Any service that speaks the S3 API
+works, as long as it supports conditional writes: AWS S3, Cloudflare R2,
+MinIO, and others.
+
+```sh
+ledger init --store s3://my-bucket/issues/web-app
+ledger init --store s3://ledger --endpoint https://<account>.r2.cloudflarestorage.com --region auto
+```
+
+`init` checks the bucket, copies any issues already in `.ledger/issues` into
+it, and writes `.ledger/config.yaml`. Commit that file, so everyone working
+here uses the same store:
+
+```yaml
+store: s3://my-bucket/issues/web-app
+endpoint: https://<account>.r2.cloudflarestorage.com   # only for S3-compatible services
+region: auto                                           # defaults to AWS_REGION, then us-east-1
+path-style: true                                       # on by default with a custom endpoint
+profile: work                                          # AWS profile for credentials
+```
+
+Credentials never go in the config. ledger reads `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`), or your AWS profile.
+
+- **The bucket is the source of truth.** Every command first refreshes a local
+  copy in `.ledger/.cache/` (which git ignores), usually with a single request,
+  then reads from it as fast as ever.
+- **Nothing is lost when two people save at once.** Each save says which
+  version it changed, and the store turns it down if someone got there first.
+  ledger then fetches the new version, makes the change again on top of it,
+  and saves that. Two edits to the same text can't both win, so `ledger edit`
+  stops and keeps your edit in a file if that happens.
+- **IDs are never handed out twice**, even to two machines creating issues at
+  the same moment.
+- **Offline, reads still work** from the local copy, with a warning saying how
+  old it is. Saves need the store.
+- `ledger sync` checks every issue in the store, which catches files changed
+  with other tools. ledger also does this on its own every ten minutes.
+
+[Remote store](docs/design/remote-store.md) explains how it works.
+
 ### Coming from `tk`
 
 ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket) and,
@@ -259,6 +304,7 @@ the same files, so numbers are comparable across commits.
 | [Data model](docs/design/data-model.md) | The records, how they're stored on disk, and why. |
 | [Queries and performance](docs/design/performance.md) | The workflows agents run, and how the design keeps them fast. |
 | [Bulk import](docs/design/bulk-import.md) | Creating a whole plan of issues from one YAML file. |
+| [Remote store](docs/design/remote-store.md) | Keeping issues in S3 with compare-and-set saves, and why it's safe. |
 
 ## Contributing
 

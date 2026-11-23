@@ -1,58 +1,74 @@
-//! Finding, loading, and saving issues on disk.
+//! Finding, loading, and saving issues.
 //!
 //! Layout:
 //!
 //! ```text
 //! <project>/
 //!   .ledger/
+//!     config.yaml      optional: where the issues live (see config.rs)
 //!     issues/
 //!       lg-a1b2.md
 //!       lg-c3d4.md
 //! ```
 //!
+//! When `config.yaml` names an S3 store, the issues live there instead, and
+//! `.ledger/.cache/remote/issues` holds a local copy that every command
+//! brings up to date before it starts (see remote.rs). Either way, reads come
+//! from a folder of Markdown files, and every write goes through `create`,
+//! `create_many` or `update`.
+//!
 //! Reads are parallel: every command that needs more than one issue loads the
 //! whole directory with rayon, parsing each file on its own thread.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 
+use crate::config::Config;
 use crate::issue::Issue;
+use crate::remote::{Remote, Saved};
 
 pub const LEDGER_DIR: &str = ".ledger";
 pub const ISSUES_DIR: &str = "issues";
 /// Set this to point ledger at a specific `.ledger` directory.
 pub const ENV_DIR: &str = "LEDGER_DIR";
 
+/// How many times a save is tried when someone else keeps saving the same
+/// issue first.
+const MAX_SAVE_ATTEMPTS: usize = 16;
+
 pub struct Store {
     /// The `.ledger` directory.
     pub root: PathBuf,
+    /// The folder issues are read from: `.ledger/issues`, or the local copy
+    /// of a remote store.
+    issues: PathBuf,
+    /// Set when the issues live in S3.
+    remote: Option<Remote>,
 }
 
 impl Store {
-    /// Find the nearest `.ledger` directory, walking up from the current one.
+    /// A store that keeps its issues in `<root>/issues`.
+    pub fn local(root: PathBuf) -> Store {
+        let issues = root.join(ISSUES_DIR);
+        Store { root, issues, remote: None }
+    }
+
+    /// Find the nearest `.ledger` directory, walking up from the current one,
+    /// and open it.
     pub fn discover() -> Result<Store> {
-        if let Some(dir) = std::env::var_os(ENV_DIR).filter(|v| !v.is_empty()) {
-            let root = PathBuf::from(dir);
-            if !root.is_dir() {
-                bail!("{ENV_DIR} points to {}, which isn't a directory", root.display());
-            }
-            return Ok(Store { root });
+        match find_root()? {
+            Some(root) => Store::open(root),
+            None => bail!(
+                "this isn't a ledger project yet (no {LEDGER_DIR} folder here or in any parent)\n\
+                 hint: run `ledger init` to start one, or `ledger create \"Your first issue\"`"
+            ),
         }
-        let cwd = std::env::current_dir().context("couldn't read the current directory")?;
-        for dir in cwd.ancestors() {
-            let candidate = dir.join(LEDGER_DIR);
-            if candidate.is_dir() {
-                return Ok(Store { root: candidate });
-            }
-        }
-        bail!(
-            "this isn't a ledger project yet (no {LEDGER_DIR} folder here or in any parent)\n\
-             hint: run `ledger init` to start one, or `ledger create \"Your first issue\"`"
-        )
     }
 
     /// Find an existing store, or create one at the project root.
@@ -60,23 +76,59 @@ impl Store {
     /// The project root is the nearest folder containing `.git`, falling back
     /// to the current directory.
     pub fn discover_or_init() -> Result<(Store, bool)> {
-        if let Ok(store) = Store::discover() {
-            return Ok((store, false));
+        if let Some(root) = find_root()? {
+            return Ok((Store::open(root)?, false));
         }
         let cwd = std::env::current_dir().context("couldn't read the current directory")?;
         let root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&cwd);
         Ok((Store::init(root)?, true))
     }
 
+    /// Open a `.ledger` folder. If its config names a remote store, connect
+    /// to it and bring the local copy up to date.
+    pub fn open(root: PathBuf) -> Result<Store> {
+        let config = Config::load(&root)?;
+        if config.store.is_none() {
+            return Ok(Store::local(root));
+        }
+        let remote = Remote::connect(&root, &config)?;
+        if let Err(e) = remote.sync(false) {
+            // Offline, with a copy from before: reading it beats failing.
+            // Saves still need the store, so they'll fail on their own.
+            if !(crate::s3::is_unreachable(&e) && remote.has_copy()) {
+                return Err(e);
+            }
+            let first = format!("{e:#}");
+            let first = first.lines().next().unwrap_or_default();
+            let when = remote.last_synced().map(crate::render::ago_from_now).unwrap_or_default();
+            eprintln!("{} {first}, so this is the copy from {when}", crate::render::yellow("warning:"));
+        }
+        let issues = remote.issues_dir();
+        Ok(Store { root, issues, remote: Some(remote) })
+    }
+
+    /// A store whose issues live in `remote`, already synced.
+    #[cfg(test)]
+    pub(crate) fn with_remote(root: PathBuf, remote: Remote) -> Store {
+        let issues = remote.issues_dir();
+        Store { root, issues, remote: Some(remote) }
+    }
+
     /// Create `.ledger/issues` inside `project`.
     pub fn init(project: &Path) -> Result<Store> {
         let root = project.join(LEDGER_DIR);
         fs::create_dir_all(root.join(ISSUES_DIR)).with_context(|| format!("couldn't create {}", root.display()))?;
-        Ok(Store { root })
+        Ok(Store::local(root))
     }
 
+    /// The remote store, when the issues live in S3.
+    pub fn remote(&self) -> Option<&Remote> {
+        self.remote.as_ref()
+    }
+
+    /// Where issue files are read from.
     pub fn issues_dir(&self) -> PathBuf {
-        self.root.join(ISSUES_DIR)
+        self.issues.clone()
     }
 
     /// The folder that contains `.ledger`, used to build ID prefixes.
@@ -126,13 +178,16 @@ impl Store {
 
     /// Load one issue, in full, from its path.
     pub fn load_path(&self, path: &Path) -> Result<Issue> {
-        load_file(path)
+        match &self.remote {
+            Some(remote) => remote.load(path),
+            None => load_file(path),
+        }
     }
 
     /// Load a single issue by (partial) ID without reading the others.
     pub fn load_one(&self, query: &str) -> Result<Issue> {
         let path = self.resolve(query)?;
-        load_file(&path)
+        self.load_path(&path)
     }
 
     /// Turn a full or partial ID into a file path.
@@ -175,8 +230,126 @@ impl Store {
         self.issues_dir().join(format!("{id}.md")).exists()
     }
 
-    /// Write an issue atomically: write a temp file, then rename over the original.
-    pub fn save(&self, issue: &Issue) -> Result<()> {
+    /// Make a change to an issue and save it.
+    ///
+    /// `change` edits the issue in place and says whether it changed
+    /// anything; if it didn't, nothing is saved. When the issues live in S3
+    /// and someone else saved this one since it was loaded, their version is
+    /// fetched, `change` runs again on it, and the save is tried again. So
+    /// `change` should describe the change ("add this note"), not set the
+    /// whole issue to something worked out from the old version.
+    ///
+    /// Returns whether anything was saved. Either way, `issue` ends up as the
+    /// latest version.
+    pub fn update(&self, issue: &mut Issue, mut change: impl FnMut(&mut Issue) -> Result<bool>) -> Result<bool> {
+        if !change(issue)? {
+            return Ok(false);
+        }
+        let Some(remote) = &self.remote else {
+            self.save(issue)?;
+            return Ok(true);
+        };
+        let id = issue.id().to_string();
+        // The version this copy of the issue was loaded at. It comes from the
+        // issue, so a copy that's out of date can never be saved as if it
+        // were the latest.
+        let mut seen: Vec<String> = issue.version.iter().cloned().collect();
+        for _ in 0..MAX_SAVE_ATTEMPTS {
+            let text = issue.to_file_string();
+            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen)? {
+                Saved::Done { etag, newer } => {
+                    // The store already has a later version that includes
+                    // this change; show that one.
+                    if let Some(fresh) = newer.and_then(|text| Issue::parse(&text, issue.path.clone(), None).ok()) {
+                        *issue = fresh;
+                    }
+                    issue.version = Some(etag);
+                    return Ok(true);
+                }
+                Saved::Changed { text, etag } => {
+                    let mut fresh = Issue::parse(&text, issue.path.clone(), None)
+                        .with_context(|| format!("someone else saved {id}, and ledger can't read their version"))?;
+                    seen.push(etag.clone());
+                    fresh.version = Some(etag);
+                    let changed = change(&mut fresh)?;
+                    *issue = fresh;
+                    if !changed {
+                        remote.abandon(&id)?;
+                        return Ok(false);
+                    }
+                }
+                Saved::Gone => bail!(
+                    "{id} has been deleted from {}\nhint: run `ledger sync` to bring your copy up to date",
+                    remote.url()
+                ),
+            }
+        }
+        remote.abandon(&id)?;
+        bail!("couldn't save {id}, because someone else kept saving it first\nhint: try again in a moment")
+    }
+
+    /// Save a new issue. When the issues live in S3 and its ID turns out to
+    /// be taken, it gets a new one.
+    pub fn create(&self, issue: &mut Issue) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return self.save(issue);
+        };
+        let mut tried = HashSet::new();
+        for _ in 0..MAX_SAVE_ATTEMPTS {
+            tried.insert(issue.id().to_string());
+            match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[])? {
+                Saved::Done { etag, .. } => {
+                    issue.version = Some(etag);
+                    return Ok(());
+                }
+                Saved::Changed { .. } | Saved::Gone => {
+                    remote.abandon(issue.id())?;
+                    let id = self.new_id_avoiding(&tried);
+                    issue.path = self.issues.join(format!("{id}.md"));
+                    issue.meta.id = id;
+                }
+            }
+        }
+        bail!("couldn't find a free ID for the new issue\nhint: try again in a moment")
+    }
+
+    /// Save new issues that may refer to each other.
+    ///
+    /// When the issues live in S3, every ID is reserved before any issue is
+    /// written. An ID that turns out to be taken is swapped for a new one
+    /// everywhere in `issues`, so references between them stay right.
+    pub fn create_many(&self, issues: &mut [Issue]) -> Result<()> {
+        let Some(remote) = &self.remote else {
+            return issues.iter().try_for_each(|issue| self.save(issue));
+        };
+        let mut tried: HashSet<String> = issues.iter().map(|i| i.id().to_string()).collect();
+        let mut todo: Vec<String> = tried.iter().cloned().collect();
+        let mut reserved = std::collections::HashMap::new();
+        for _ in 0..MAX_SAVE_ATTEMPTS {
+            let got = remote.reserve(&todo)?;
+            reserved.extend(got.reserved);
+            todo.clear();
+            for old in got.taken {
+                let new = self.new_id_avoiding(&tried);
+                tried.insert(new.clone());
+                rename(issues, &old, &new, &self.issues);
+                todo.push(new);
+            }
+            if todo.is_empty() {
+                break;
+            }
+        }
+        if !todo.is_empty() {
+            bail!("couldn't find free IDs for the new issues\nhint: try again in a moment");
+        }
+        let items: Vec<(String, String, String)> =
+            issues.iter().map(|i| (i.id().to_string(), i.to_file_string(), reserved[i.id()].clone())).collect();
+        remote.fill(&items)
+    }
+
+    /// Write an issue file atomically: write a temp file, then rename over
+    /// the original. Only for local stores; see `update` and `create`.
+    fn save(&self, issue: &Issue) -> Result<()> {
         let dir = self.issues_dir();
         fs::create_dir_all(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
         let path = dir.join(format!("{}.md", issue.id()));
@@ -192,6 +365,10 @@ impl Store {
 
     /// Make a fresh ID like `lg-7k2q` that isn't taken yet.
     pub fn new_id(&self) -> String {
+        self.new_id_avoiding(&HashSet::new())
+    }
+
+    fn new_id_avoiding(&self, avoid: &HashSet<String>) -> String {
         let prefix = id_prefix(&self.project_name());
         loop {
             let suffix: String = (0..4)
@@ -201,9 +378,42 @@ impl Store {
                 })
                 .collect();
             let id = format!("{prefix}-{suffix}");
-            if !self.exists(&id) {
+            if !avoid.contains(&id) && !self.exists(&id) {
                 return id;
             }
+        }
+    }
+}
+
+/// The nearest `.ledger` folder: `LEDGER_DIR`, or the current folder or one
+/// of its parents.
+pub fn find_root() -> Result<Option<PathBuf>> {
+    if let Some(dir) = std::env::var_os(ENV_DIR).filter(|v| !v.is_empty()) {
+        let root = PathBuf::from(dir);
+        if !root.is_dir() {
+            bail!("{ENV_DIR} points to {}, which isn't a directory", root.display());
+        }
+        return Ok(Some(root));
+    }
+    let cwd = std::env::current_dir().context("couldn't read the current directory")?;
+    Ok(cwd.ancestors().map(|dir| dir.join(LEDGER_DIR)).find(|candidate| candidate.is_dir()))
+}
+
+/// Give the issue with ID `from` the ID `to`, and point every reference to it
+/// among `issues` there too.
+fn rename(issues: &mut [Issue], from: &str, to: &str, dir: &Path) {
+    for issue in issues {
+        if issue.meta.id == from {
+            issue.meta.id = to.to_string();
+            issue.path = dir.join(format!("{to}.md"));
+        }
+        for list in [&mut issue.meta.deps, &mut issue.meta.links] {
+            for item in list.iter_mut().filter(|item| *item == from) {
+                *item = to.to_string();
+            }
+        }
+        if issue.meta.parent.as_deref() == Some(from) {
+            issue.meta.parent = Some(to.to_string());
         }
     }
 }
@@ -353,6 +563,12 @@ fn stem(path: &Path) -> String {
 }
 
 pub(crate) fn load_file(path: &Path) -> Result<Issue> {
+    let (text, modified) = read_file(path)?;
+    Issue::parse(&text, path.to_path_buf(), modified)
+}
+
+/// An issue file's text and modified time.
+pub(crate) fn read_file(path: &Path) -> Result<(String, Option<std::time::SystemTime>)> {
     use std::io::Read;
     // One open, one fstat, one read: the metadata comes from the open handle
     // and also sizes the buffer, so there's no second lookup by path.
@@ -363,8 +579,7 @@ pub(crate) fn load_file(path: &Path) -> Result<Issue> {
         file.read_to_string(&mut text)?;
         Ok((text, meta.modified().ok()))
     };
-    let (text, modified) = read().with_context(|| format!("couldn't read {}", path.display()))?;
-    Issue::parse(&text, path.to_path_buf(), modified)
+    read().with_context(|| format!("couldn't read {}", path.display()))
 }
 
 /// Load what the index keeps (metadata and title) without reading the whole
@@ -458,6 +673,8 @@ pub struct Issues {
     /// strings. FxHash is much faster than the default hasher for short IDs,
     /// and IDs come from the user's own repo, so hash flooding isn't a concern.
     index: hashbrown::HashTable<usize>,
+    /// Where every link is, by the ID it points to (see `prepare_related`).
+    linked_from: OnceLock<hashbrown::HashTable<(u32, u32)>>,
 }
 
 impl Issues {
@@ -470,7 +687,7 @@ impl Issues {
                 index.insert_unique(hash(id), pos, |&p: &usize| hash(list[p].id()));
             }
         }
-        Issues { list, index }
+        Issues { list, index, linked_from: OnceLock::new() }
     }
 
     pub fn get(&self, id: &str) -> Option<&Issue> {
@@ -497,6 +714,63 @@ impl Issues {
             .filter(|d| self.get(d).is_none_or(|dep| dep.status().is_active()))
             .map(String::as_str)
             .collect()
+    }
+
+    /// Every issue related to `issue`. A link is stored on just one of the two
+    /// issues (so linking never has to change two files at once), so this
+    /// looks both ways: the issue's own links first, then the issues linking
+    /// to it (see `linking_to`).
+    pub fn related<'a>(&'a self, issue: &'a Issue) -> Vec<&'a str> {
+        let mut out: Vec<&str> = issue.meta.links.iter().map(String::as_str).collect();
+        for other in self.linking_to(issue) {
+            if !out.contains(&other) {
+                out.push(other);
+            }
+        }
+        out
+    }
+
+    /// The other issues whose own links name `issue`, by ID.
+    ///
+    /// For one issue, this reads every issue's links. Asking about many
+    /// issues is quicker after `prepare_related`.
+    pub fn linking_to<'a>(&'a self, issue: &'a Issue) -> Vec<&'a str> {
+        let id = issue.id();
+        let mut back: Vec<&str> = match self.linked_from.get() {
+            Some(table) => table
+                .iter_hash(hash(id))
+                .filter(|&&(p, n)| self.list[p as usize].meta.links[n as usize] == id)
+                .map(|&(p, _)| self.list[p as usize].id())
+                .filter(|&other| other != id)
+                .collect(),
+            None => self
+                .list
+                .iter()
+                .filter(|o| o.id() != id && o.meta.links.iter().any(|l| l == id))
+                .map(Issue::id)
+                .collect(),
+        };
+        back.sort_unstable();
+        back.dedup();
+        back
+    }
+
+    /// Build the table that makes `related` quick, before asking about many
+    /// issues. It holds each link's place, (issue, link), found by the hash
+    /// of the ID it points to, so building it copies no strings.
+    pub fn prepare_related(&self) {
+        self.linked_from.get_or_init(|| {
+            let mut table = hashbrown::HashTable::new();
+            for (pos, issue) in self.list.iter().enumerate() {
+                for (n, link) in issue.meta.links.iter().enumerate() {
+                    table.insert_unique(hash(link), (pos as u32, n as u32), |&(p, n)| {
+                        hash(&self.list[p as usize].meta.links[n as usize])
+                    });
+                }
+            }
+            table
+        });
+        crate::trace::mark(|| "indexed links".into());
     }
 }
 

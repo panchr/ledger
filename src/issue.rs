@@ -169,6 +169,10 @@ pub struct Issue {
     pub summary: bool,
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
+    /// When the issues live in a remote store: which version of the issue
+    /// this is. A save only lands if the store still holds this version, so
+    /// the version always travels with the text it belongs to.
+    pub version: Option<String>,
 }
 
 impl Issue {
@@ -182,7 +186,7 @@ impl Issue {
 
     /// A fully loaded issue.
     pub fn new(meta: Meta, body: String, path: PathBuf, modified: Option<SystemTime>) -> Issue {
-        Issue { title: title_of(&body).to_string(), meta, body, summary: false, path, modified }
+        Issue { title: title_of(&body).to_string(), meta, body, summary: false, path, modified, version: None }
     }
 
     /// The first `# Heading` in the body, or "Untitled".
@@ -276,6 +280,68 @@ impl Issue {
         }
         self.body.push_str(&format!("\n**{timestamp}**\n\n{}\n", note.trim_end()));
     }
+}
+
+/// Carry an edit over to the latest version of an issue.
+///
+/// `edited` is `base` as someone edited it; `current` is the issue as it is
+/// now, which may have changed since `base`. Every field the edit changed is
+/// set on `current`, lists keep both sides' additions and removals, and the
+/// body is taken from the edit as long as `current`'s body is still `base`'s.
+/// If both changed the body, that's a conflict ledger can't settle, so it's
+/// an error. Returns whether `current` changed.
+pub fn merge_edit(base: &Issue, edited: &Issue, current: &mut Issue) -> Result<bool> {
+    let (b, e) = (&base.meta, &edited.meta);
+    let before = current.clone();
+    let c = &mut current.meta;
+    if e.status != b.status {
+        c.status = e.status;
+    }
+    if e.kind != b.kind {
+        c.kind = e.kind;
+    }
+    if e.priority != b.priority {
+        c.priority = e.priority;
+    }
+    for (bf, ef, cf) in [
+        (&b.created, &e.created, &mut c.created),
+        (&b.assignee, &e.assignee, &mut c.assignee),
+        (&b.external_ref, &e.external_ref, &mut c.external_ref),
+        (&b.parent, &e.parent, &mut c.parent),
+    ] {
+        if ef != bf {
+            cf.clone_from(ef);
+        }
+    }
+    for (bl, el, cl) in
+        [(&b.deps, &e.deps, &mut c.deps), (&b.links, &e.links, &mut c.links), (&b.tags, &e.tags, &mut c.tags)]
+    {
+        cl.retain(|item| el.contains(item) || !bl.contains(item));
+        for item in el {
+            if !bl.contains(item) && !cl.contains(item) {
+                cl.push(item.clone());
+            }
+        }
+    }
+    for key in b.extra.keys().chain(e.extra.keys()) {
+        if e.extra.get(key) != b.extra.get(key) {
+            match e.extra.get(key) {
+                Some(value) => c.extra.insert(key.clone(), value.clone()),
+                None => c.extra.remove(key),
+            };
+        }
+    }
+    if edited.body != base.body && current.body != edited.body {
+        if current.body != base.body {
+            bail!(
+                "{} changed while you were editing it, and both versions changed the text, so ledger can't combine them",
+                current.id()
+            );
+        }
+        current.body.clone_from(&edited.body);
+        current.title = title_of(&current.body).to_string();
+    }
+    Ok(current.meta != before.meta || current.body != before.body)
 }
 
 /// Build the body for a brand new issue.
@@ -418,6 +484,35 @@ mod tests {
         issue.add_note("2026-11-06T08:00:00Z", "second");
         assert_eq!(issue.body.matches("## Notes").count(), 1);
         assert!(issue.body.ends_with("**2026-11-06T08:00:00Z**\n\nsecond\n"));
+    }
+
+    #[test]
+    fn edits_merge_onto_newer_versions() {
+        let base = sample();
+        let mut edited = base.clone();
+        edited.meta.priority = 0;
+        edited.meta.tags = vec!["ui".into(), "urgent".into()]; // dropped backend, added urgent
+        edited.body = edited.body.replace("It is broken.", "It is very broken.");
+
+        // Someone else closed it and tagged it meanwhile, without touching the text.
+        let mut current = base.clone();
+        current.meta.status = Status::Closed;
+        current.meta.tags.push("triaged".into());
+        assert!(merge_edit(&base, &edited, &mut current).unwrap());
+        assert_eq!(current.meta.status, Status::Closed);
+        assert_eq!(current.meta.priority, 0);
+        assert_eq!(current.meta.tags, vec!["ui", "triaged", "urgent"]);
+        assert!(current.body.contains("very broken"));
+
+        // Both changed the text: refuse rather than lose one.
+        let mut clash = base.clone();
+        clash.body.push_str("\nMore detail.\n");
+        let err = merge_edit(&base, &edited, &mut clash).unwrap_err();
+        assert!(err.to_string().contains("both versions changed the text"));
+
+        // Nothing left to do.
+        let mut same = edited.clone();
+        assert!(!merge_edit(&base, &edited, &mut same).unwrap());
     }
 
     #[test]

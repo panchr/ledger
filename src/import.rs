@@ -106,8 +106,6 @@ pub struct Planned {
 
 pub struct Outcome {
     pub created: Vec<Planned>,
-    /// Existing issues that gained a link back to a new one.
-    pub updated: Vec<Issue>,
     pub cycles: Vec<Vec<String>>,
 }
 
@@ -201,7 +199,6 @@ pub fn plan(store: &Store, yaml: &str, now: &str) -> Result<Outcome> {
     };
 
     let mut created: Vec<Planned> = Vec::with_capacity(flat.len());
-    let mut back_links: Vec<(String, String)> = Vec::new(); // (existing id, new id)
     for (i, &(item, plan_parent, depth)) in flat.iter().enumerate() {
         let priority = match &item.priority {
             None => issue::DEFAULT_PRIORITY,
@@ -239,11 +236,6 @@ pub fn plan(store: &Store, yaml: &str, now: &str) -> Result<Outcome> {
         if deps.contains(&ids[i]) {
             problems.push(format!("{} depends on itself", label(item)));
         }
-        for link in &links {
-            if !taken.contains(link) {
-                back_links.push((link.clone(), ids[i].clone()));
-            }
-        }
 
         let mut body = issue::new_body(
             item.title.trim(),
@@ -276,18 +268,9 @@ pub fn plan(store: &Store, yaml: &str, now: &str) -> Result<Outcome> {
         created.push(Planned { key: item.key.clone(), issue: new, depth });
     }
 
-    // Related issues created in this plan must point back at each other too.
-    let by_id: HashMap<String, usize> =
-        created.iter().enumerate().map(|(i, p)| (p.issue.id().to_string(), i)).collect();
-    let pairs: Vec<(usize, String)> = created
-        .iter()
-        .flat_map(|p| p.issue.meta.links.iter().filter_map(|l| by_id.get(l).map(|&j| (j, p.issue.id().to_string()))))
-        .collect();
-    for (j, back) in pairs {
-        if !created[j].issue.meta.links.contains(&back) {
-            created[j].issue.meta.links.push(back);
-        }
-    }
+    // A link is stored on one side only (see `Issues::related`), so a link to
+    // an existing issue changes nothing but the new issue, and the import
+    // never has to rewrite issues that are already there.
 
     if !problems.is_empty() {
         let count = problems.len();
@@ -299,30 +282,30 @@ pub fn plan(store: &Store, yaml: &str, now: &str) -> Result<Outcome> {
         );
     }
 
-    // Existing issues that get a link back to a new one.
-    let mut updated: Vec<Issue> = Vec::new();
-    for (existing_id, new_id) in back_links {
-        let mut issue = match updated.iter().position(|u| u.id() == existing_id) {
-            Some(pos) => updated.remove(pos),
-            None => store.load_one(&existing_id)?,
-        };
-        if !issue.meta.links.contains(&new_id) {
-            issue.meta.links.push(new_id);
-        }
-        updated.push(issue);
-    }
-
     let cycles = cycles_after(&existing, &created);
-    Ok(Outcome { created, updated, cycles })
+    Ok(Outcome { created, cycles })
 }
 
-/// Save everything a plan built.
-pub fn write(store: &Store, outcome: &Outcome) -> Result<()> {
-    for planned in &outcome.created {
-        store.save(&planned.issue)?;
+/// Save every issue a plan built. If the store has to give some of them
+/// different IDs (someone else took one in the meantime), `outcome` is
+/// updated to match.
+pub fn write(store: &Store, outcome: &mut Outcome) -> Result<()> {
+    let mut issues: Vec<Issue> = outcome.created.iter().map(|p| p.issue.clone()).collect();
+    store.create_many(&mut issues)?;
+    let renamed: HashMap<String, String> = outcome
+        .created
+        .iter()
+        .zip(&issues)
+        .filter(|(p, i)| p.issue.id() != i.id())
+        .map(|(p, i)| (p.issue.id().to_string(), i.id().to_string()))
+        .collect();
+    for (planned, issue) in outcome.created.iter_mut().zip(issues) {
+        planned.issue = issue;
     }
-    for issue in &outcome.updated {
-        store.save(issue)?;
+    for id in outcome.cycles.iter_mut().flatten() {
+        if let Some(new) = renamed.get(id) {
+            *id = new.clone();
+        }
     }
     Ok(())
 }
