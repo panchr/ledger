@@ -26,7 +26,8 @@
 //!
 //! ```text
 //! issues/<id>.md   The copies.
-//! etags            Which version (ETag and history) of each issue its copy is.
+//! etags            Which version (ETag and history) of each issue its copy is,
+//! etags.recent     and what changed since that was written (see `versions.rs`).
 //! state            Where the copy came from, how far through the log it's read,
 //!                  and when it last listed every issue.
 //! pending          Saves that may not be in the log yet (normally absent).
@@ -34,8 +35,9 @@
 //! ```
 //!
 //! Every file here is replaced whole (written to a temp file, then renamed),
-//! so it can be read without the lock. The lock is only held while writing,
-//! never during a request, so a slow network never holds up other commands.
+//! except `etags.recent`, which only grows by whole lines. So all of them can
+//! be read without the lock. The lock is only held while writing, never
+//! during a request, so a slow network never holds up other commands.
 //!
 //! # Staying current
 //!
@@ -108,6 +110,7 @@ use crate::config::{Config, S3Url};
 use crate::issue::Issue;
 use crate::s3::{self, Client, Condition, Get, Put};
 use crate::trace;
+use crate::versions::{Known, Versions};
 
 /// How often to list every issue, as a check on the log.
 const LIST_EVERY: Duration = Duration::from_secs(10 * 60);
@@ -185,15 +188,6 @@ struct State {
     synced_at: i64,
 }
 
-/// What the copy knows about the version of an issue it holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Known {
-    etag: String,
-    /// The version's history: the saves it includes, newest first (see
-    /// "Saving" above).
-    saves: String,
-}
-
 /// One save to record locally and announce.
 struct Written<'a> {
     id: &'a str,
@@ -227,6 +221,8 @@ pub struct Remote {
     dir: PathBuf,
     /// The `.ledger` folder.
     root: PathBuf,
+    /// Which version of each issue the copy holds.
+    versions: Versions,
     /// The version of each issue as this command last saw it, for its
     /// history, which a save on top of that version passes on.
     loaded: Mutex<HashMap<String, Known>>,
@@ -267,6 +263,7 @@ impl Remote {
             url,
             source,
             host,
+            versions: Versions::new(&root.join(".cache").join("remote")),
             dir: root.join(".cache").join("remote"),
             root: root.to_path_buf(),
             loaded: Mutex::new(HashMap::new()),
@@ -391,7 +388,6 @@ impl Remote {
     /// version (`None` names no version: ask anyway). Each request names the
     /// copy's version, so an unchanged issue costs no download.
     fn fetch(&self, wanted: Vec<(String, Option<String>)>) -> Vec<Fetched> {
-        let etags = self.read_etags();
         // Each issue once. Entries aren't in the order their saves landed (an
         // entry is added after its save, so a slow client's can end up behind
         // the entry for a later save), so a version only counts as named when
@@ -409,6 +405,8 @@ impl Remote {
                 }
             }
         }
+        let ids: Vec<&String> = by_id.keys().collect();
+        let etags = self.versions.of(&ids);
         let dir = self.issues_dir();
         let todo: Vec<(String, Option<String>, Option<String>)> = by_id
             .into_iter()
@@ -447,10 +445,11 @@ impl Remote {
                     // Another command started over for a different store.
                     return Ok(synced);
                 }
-                // With nothing to write down, which is every command that
-                // finds the log quiet, there's no need to read every version.
-                let mut etags = if fetched.is_empty() { HashMap::new() } else { self.read_etags() };
-                let mut changed = false;
+                // Only the versions of what came back are looked up, so a
+                // command that finds the log quiet reads none of them.
+                let ids: Vec<&String> = fetched.iter().map(|f| &f.id).collect();
+                let etags = self.versions.of(&ids);
+                let mut changes: Vec<(String, Option<Known>)> = Vec::new();
                 let mut removed = HashSet::new();
                 for f in fetched {
                     if etags.get(&f.id).map(|k| &k.etag) != f.before.as_ref() {
@@ -464,14 +463,15 @@ impl Remote {
                             // holds, which only costs a needless retry on the
                             // next save.
                             self.write_copy(&f.id, &object.body, object.last_modified)?;
-                            etags.insert(f.id, Known { etag: object.etag, saves: object.saves });
-                            changed = true;
+                            changes.push((f.id, Some(Known { etag: object.etag, saves: object.saves })));
                             synced.fetched += 1;
                         }
                         // Empty: deleted, or an ID being reserved.
                         Ok(Get::Found(_) | Get::NotFound) => {
                             self.remove_copy(&f.id)?;
-                            changed |= etags.remove(&f.id).is_some();
+                            if etags.contains_key(&f.id) {
+                                changes.push((f.id.clone(), None));
+                            }
                             removed.insert(f.id);
                         }
                         Ok(Get::NotModified) => {}
@@ -481,9 +481,7 @@ impl Remote {
                     }
                 }
                 synced.removed += removed.len();
-                if changed {
-                    self.write_etags(&held, &etags)?;
-                }
+                self.record_versions(&held, &changes)?;
                 // Only once everything asked for is written down: a cursor
                 // that moved first would leave whatever is still being asked
                 // for again with no entry left to bring it back.
@@ -515,7 +513,7 @@ impl Remote {
         // Find the end of the log first. Anything saved after this point gets
         // a later entry, which the next sync reads.
         let end = self.find_log_end(state.seq)?;
-        let etags = self.read_etags();
+        let etags = self.versions.all();
         let listed = self.list_issues(&etags)?;
         trace::mark(|| format!("listed {} issue objects", listed.len()));
         let dir = self.issues_dir();
@@ -724,7 +722,7 @@ impl Remote {
         let (text, modified) = crate::store::read_file(path)?;
         let mut issue = Issue::parse(&text, path.to_path_buf(), modified)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-        if let Some(known) = self.read_known(stem) {
+        if let Some(known) = self.versions.get(stem) {
             // The version goes on the issue itself, not in a table by ID: a
             // command can hold the same issue twice, and each has to be saved
             // against the version its own text came from.
@@ -938,7 +936,9 @@ impl Remote {
         let mut unsure = Vec::new();
         {
             let held = self.lock(true)?;
-            let mut etags = self.read_etags();
+            let ids: Vec<&str> = written.iter().map(|w| w.id).collect();
+            let etags = self.versions.of(&ids);
+            let mut changes = Vec::with_capacity(written.len());
             for w in written {
                 match etags.get(w.id) {
                     Some(current) if current.etag == w.etag => {}
@@ -948,11 +948,12 @@ impl Remote {
                     Some(current) if !w.seen.contains(&current.etag) => unsure.push((w.id.to_string(), None)),
                     _ => {
                         self.write_copy(w.id, w.text.as_bytes(), None)?;
-                        etags.insert(w.id.to_string(), Known { etag: w.etag.to_string(), saves: w.saves.to_string() });
+                        let known = Known { etag: w.etag.to_string(), saves: w.saves.to_string() };
+                        changes.push((w.id.to_string(), Some(known)));
                     }
                 }
             }
-            self.write_etags(&held, &etags)?;
+            self.record_versions(&held, &changes)?;
         }
         let lines: String = written.iter().map(|w| format!("{} {}\n", w.id, w.etag)).collect();
         let ids: Vec<&str> = written.iter().map(|w| w.id).collect();
@@ -1029,38 +1030,12 @@ impl Remote {
         write_atomic(&self.dir.join("state"), &serde_json::to_vec_pretty(state)?)
     }
 
-    /// Which version each copy is: `<id> <etag> [<saves>]` lines in the
-    /// `etags` file. Missing or unreadable means none. It's always replaced
-    /// whole, so reading it without the lock is safe.
-    fn read_etags(&self) -> HashMap<String, Known> {
-        let text = fs::read_to_string(self.dir.join("etags")).unwrap_or_default();
-        text.lines().filter_map(parse_known).map(|(id, known)| (id.to_string(), known)).collect()
-    }
-
-    /// Which version one copy is, without reading every line into a map.
-    fn read_known(&self, id: &str) -> Option<Known> {
-        let text = fs::read_to_string(self.dir.join("etags")).ok()?;
-        text.lines()
-            .filter(|line| line.len() > id.len() && line.starts_with(id) && line.as_bytes()[id.len()] == b' ')
-            .find_map(parse_known)
-            .map(|(_, known)| known)
-    }
-
-    fn write_etags(&self, _held: &Held, etags: &HashMap<String, Known>) -> Result<()> {
-        let mut lines: Vec<(&String, &Known)> = etags.iter().collect();
-        lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        let mut text = String::with_capacity(lines.len() * 64);
-        for (id, known) in lines {
-            text.push_str(id);
-            text.push(' ');
-            text.push_str(&known.etag);
-            if !known.saves.is_empty() {
-                text.push(' ');
-                text.push_str(&known.saves);
-            }
-            text.push('\n');
-        }
-        write_atomic(&self.dir.join("etags"), text.as_bytes())
+    /// Note which version each of these copies is now, or with `None`, that
+    /// the copy is gone.
+    fn record_versions(&self, _held: &Held, changes: &[(String, Option<Known>)]) -> Result<()> {
+        let changes: Vec<(&str, Option<&Known>)> =
+            changes.iter().map(|(id, known)| (id.as_str(), known.as_ref())).collect();
+        self.versions.record(&changes)
     }
 
     /// Pending saves: `(id, pid, unix seconds)` each.
@@ -1142,7 +1117,8 @@ impl Remote {
         if issues.exists() {
             fs::remove_dir_all(&issues).with_context(|| format!("couldn't clear {}", issues.display()))?;
         }
-        for file in ["etags", "pending", "state"] {
+        self.versions.clear();
+        for file in ["pending", "state"] {
             let _ = fs::remove_file(self.dir.join(file));
         }
         // The index describes the old copies. It would notice they changed,
@@ -1220,15 +1196,6 @@ fn hole_is_old(after: &LogEntry, date: Option<Timestamp>) -> bool {
     after.last_modified.is_none_or(|then| now.as_second() - then.as_second() > HOLE_PATIENCE.as_secs() as i64)
 }
 
-/// One line of the `etags` file.
-fn parse_known(line: &str) -> Option<(&str, Known)> {
-    let mut parts = line.split(' ');
-    let id = parts.next().filter(|id| !id.is_empty())?;
-    let etag = parts.next().filter(|etag| !etag.is_empty())?.to_string();
-    let saves = parts.next().unwrap_or_default().to_string();
-    Some((id, Known { etag, saves }))
-}
-
 /// A random name for one save, for its version's history.
 fn new_token() -> String {
     (0..12)
@@ -1284,7 +1251,7 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
     fs::write(&tmp, bytes).with_context(|| format!("couldn't write {}", tmp.display()))?;
@@ -1552,8 +1519,6 @@ mod tests {
         assert!(history.starts_with("s39,s38,"));
         assert_eq!(history.split(',').count(), HISTORY);
         assert!(includes(&history, "s24") && !includes(&history, "s23") && !includes(&history, "s3"));
-        assert_eq!(parse_known("t-1 abc s1,s2"), Some(("t-1", Known { etag: "abc".into(), saves: "s1,s2".into() })));
-        assert_eq!(parse_known("t-1 abc"), Some(("t-1", Known { etag: "abc".into(), saves: String::new() })));
     }
 
     #[test]

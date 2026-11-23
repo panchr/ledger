@@ -729,6 +729,44 @@ fn log_entries_out_of_order_still_bring_a_copy_up_to_date() {
     assert!(shown.contains("from b"), "A's copy was left a version behind:\n{shown}");
 }
 
+#[test]
+fn a_save_adds_to_the_table_of_versions_without_writing_it_again() {
+    let s3 = FakeS3::start();
+    // Enough issues that a first sync writes the table down whole.
+    for n in 0..300 {
+        let text = format!("---\nid: big-{n:03}\nstatus: open\n---\n# Issue {n}\n");
+        s3.put(&format!("{PREFIX}issues/big-{n:03}.md"), text.as_bytes());
+    }
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    a.run(&["sync"]);
+    b.run(&["sync"]);
+    let table = |m: &Machine| std::fs::read(m.dir.path().join(".ledger/.cache/remote/etags")).unwrap();
+    let (before_a, before_b) = (table(&a), table(&b));
+    let refused = s3.shared.conflicts.load(Ordering::SeqCst);
+    // Saves, and the fetches they cause on another machine, leave it alone
+    // and are still remembered.
+    let ids = ["big-007", "big-150", "big-299"];
+    a.run(&["note", ids[0], "one"]);
+    a.run(&["close", ids[1]]);
+    assert!(b.run(&["show", ids[0]]).contains("one"));
+    a.run(&["note", ids[0], "two"]);
+    b.run(&["note", ids[0], "three"]);
+    b.run(&["start", ids[2]]);
+    assert_eq!(table(&a), before_a, "a save wrote the whole table again");
+    assert_eq!(table(&b), before_b, "a fetch wrote the whole table again");
+    for m in [&a, &b] {
+        m.run(&["list"]);
+        for id in ids {
+            assert_eq!(m.copy(id), stored(&s3, id));
+        }
+    }
+    let text = stored(&s3, ids[0]);
+    assert!(text.contains("one") && text.contains("two") && text.contains("three"), "{text}");
+    // And every save went through first time: each machine knew which
+    // version it held.
+    assert_eq!(s3.shared.conflicts.load(Ordering::SeqCst), refused);
+}
+
 /// A soak test: three machines, eighteen commands at a time, and a service
 /// that loses answers, fails after writing, and stalls. Which saves collide
 /// depends on timing, but what has to be true afterwards doesn't.

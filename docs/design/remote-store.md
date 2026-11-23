@@ -130,7 +130,15 @@ command work unchanged.
 Several commands on one machine can run at once, so the copy has a lock. It's
 only held while writing files, never while waiting on the network, so one slow
 request never holds up another command. Every file in the copy is replaced
-whole, so reading needs no lock.
+whole or only added to, so reading needs no lock.
+
+Which version each copy is lives in a table, `etags`, sorted by ID. A save or
+a sync changes a handful of issues out of what may be a hundred thousand, so
+the change is added to a small file beside it, `etags.recent`, and one issue
+is found by binary search. The table is only written again once the recent
+changes pass 128 KB. With that, `ledger note` on 100,000 issues takes 6 to
+7 ms, close to the 4 ms of a local project; rewriting the table on every save
+took 90 ms.
 
 Since requests go out without the lock, two commands can fetch the same issue
 at once and get different versions back. Each answer is only written if the
