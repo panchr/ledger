@@ -47,6 +47,12 @@
 //! went out; if another command here changed it meanwhile, it's asked for
 //! again (see `commit`).
 //!
+//! An entry is added after its save, so entries aren't in the order the saves
+//! landed: a client held up in between can add its entry after the entry for
+//! a later save. So an issue is only skipped when every new entry naming it
+//! names the version the copy already is, and the cursor only moves past
+//! entries once everything they name is written down.
+//!
 //! The log is only a hint about what to fetch. Every ten minutes, or when the
 //! log can't be trusted, ledger lists every issue object instead and fetches
 //! whatever differs from its copy. That catches anything the log missed: an
@@ -86,6 +92,7 @@
 //! full, by every save, and every concurrent save would conflict on it. Log
 //! entries are a few bytes each and never conflict except on the number.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -385,10 +392,22 @@ impl Remote {
     /// copy's version, so an unchanged issue costs no download.
     fn fetch(&self, wanted: Vec<(String, Option<String>)>) -> Vec<Fetched> {
         let etags = self.read_etags();
-        // Each issue once; a version named by a later entry wins.
+        // Each issue once. Entries aren't in the order their saves landed (an
+        // entry is added after its save, so a slow client's can end up behind
+        // the entry for a later save), so a version only counts as named when
+        // every entry agrees on it.
         let mut by_id: HashMap<String, Option<String>> = HashMap::new();
         for (id, etag) in wanted {
-            by_id.insert(id, etag);
+            match by_id.entry(id) {
+                Entry::Vacant(first) => {
+                    first.insert(etag);
+                }
+                Entry::Occupied(mut earlier) => {
+                    if *earlier.get() != etag {
+                        earlier.insert(None);
+                    }
+                }
+            }
         }
         let dir = self.issues_dir();
         let todo: Vec<(String, Option<String>, Option<String>)> = by_id
@@ -418,7 +437,7 @@ impl Remote {
     fn commit(&self, fetched: Vec<Fetched>, seq: u64, listed: bool) -> Result<Synced> {
         let mut synced = Synced { listed_everything: listed, ..Synced::default() };
         let mut fetched = fetched;
-        for round in 0..4 {
+        for _ in 0..4 {
             let mut again = Vec::new();
             let mut first_error = None;
             {
@@ -463,7 +482,10 @@ impl Remote {
                 if changed {
                     self.write_etags(&held, &etags)?;
                 }
-                if first_error.is_none() && round == 0 {
+                // Only once everything asked for is written down: a cursor
+                // that moved first would leave whatever is still being asked
+                // for again with no entry left to bring it back.
+                if first_error.is_none() && again.is_empty() {
                     let now = Timestamp::now().as_second();
                     state.seq = state.seq.max(seq);
                     if listed {
@@ -1436,6 +1458,43 @@ mod tests {
         let mine = fresh.to_file_string();
         assert!(matches!(b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()]).unwrap(), Saved::Done(None)));
         assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn the_cursor_only_passes_entries_it_has_written_down() {
+        let s3 = FakeS3::start();
+        let (dir, store) = project(&s3);
+        let mut x = issue(&store, "t-1", &[]);
+        store.create(&mut x).unwrap();
+        // Two commands on this machine, both up to date with the first version.
+        let root = dir.path().join(".ledger");
+        let config =
+            Config { store: Some("s3://test-bucket/p".into()), endpoint: Some(s3.endpoint()), ..Config::default() };
+        let a = Remote::connect_with(&root, &config, credentials()).unwrap();
+        let b = Remote::connect_with(&root, &config, credentials()).unwrap();
+        a.sync(false).unwrap();
+        let first = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap();
+        // Another machine saves (entry 2). B reads that entry and fetches the
+        // issue, but is slow to write it down.
+        let second = first.replace("priority: 2", "priority: 1");
+        s3.put("p/issues/t-1.md", second.as_bytes());
+        s3.put(&format!("p/log/{:020}", 2), b"t-1\n");
+        let slow = b.fetch(vec![("t-1".into(), None)]);
+        // The other machine saves again (entry 3). A reads both entries and
+        // fetches the latest.
+        let third = second.replace("status: open", "status: closed");
+        s3.put("p/issues/t-1.md", third.as_bytes());
+        s3.put(&format!("p/log/{:020}", 3), b"t-1\n");
+        let fresh = a.fetch(vec![("t-1".into(), None)]);
+        // B writes its older answer down first. A sees the copy changed under
+        // it and asks again, but the network has just gone.
+        b.commit(slow, 2, false).unwrap();
+        s3.shared.offline.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(a.commit(fresh, 3, false).is_err());
+        s3.shared.offline.store(false, std::sync::atomic::Ordering::SeqCst);
+        // The next command must still read entry 3.
+        a.sync(false).unwrap();
+        assert_eq!(fs::read_to_string(store.issues_dir().join("t-1.md")).unwrap(), third);
     }
 
     #[test]

@@ -79,6 +79,13 @@ nothing changed. Each new entry names issues to fetch, and each is fetched with
 `If-None-Match` on the copy's ETag, so a version already on disk costs no
 download.
 
+An entry is added after its save lands, so the log isn't in the order of the
+saves: a client that's held up in between can add its entry after the entry
+for a later save of the same issue. So an entry is never taken as proof that
+a copy is current unless every new entry for that issue names the same
+version, and a copy's place in the log only moves forward once everything the
+entries name is on disk.
+
 Log numbers are taken with `If-None-Match: *`, so two clients can never take
 the same one, and a number is only tried once the one before it exists. If a
 reader sees a hole (a client took 41 and 43 appeared, because 42 is still on

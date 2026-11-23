@@ -705,3 +705,85 @@ fn a_cut_short_copy_is_fetched_again() {
     assert!(m.run(&["sync"]).contains("Fetched 1"));
     assert!(m.run(&["show", &id]).contains("Torn"));
 }
+
+// ----------------------------------------- races found in a second review ----
+
+#[test]
+fn log_entries_out_of_order_still_bring_a_copy_up_to_date() {
+    let s3 = FakeS3::start();
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    let id = a.create("Busy");
+    b.run(&["list"]);
+    // A saves, then B saves on top of that. But B's log entry lands first,
+    // as it does when A is held up between saving and adding its own (a
+    // retry, a busy disk).
+    a.run(&["note", &id, "from a"]);
+    b.run(&["note", &id, "from b"]);
+    let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
+    let (first, second) = (s3.get(&two).unwrap().body, s3.get(&three).unwrap().body);
+    s3.put(&two, &second);
+    s3.put(&three, &first);
+    // A's next command reads both entries. The last one names the version
+    // A's copy already is (its own save), but that isn't the latest.
+    let shown = a.run(&["show", &id, "--raw"]);
+    assert!(shown.contains("from b"), "A's copy was left a version behind:\n{shown}");
+}
+
+/// A soak test: three machines, eighteen commands at a time, and a service
+/// that loses answers, fails after writing, and stalls. Which saves collide
+/// depends on timing, but what has to be true afterwards doesn't.
+#[test]
+fn nothing_is_lost_or_left_behind_when_the_service_misbehaves() {
+    let s3 = FakeS3::start();
+    let machines: Vec<Machine> = (0..3).map(|_| Machine::new(&s3)).collect();
+    let ids: Vec<String> = (0..3).map(|n| machines[0].create(&format!("Issue {n}"))).collect();
+    for m in &machines {
+        m.run(&["list"]);
+    }
+    s3.shared.stall_ms.store(150, Ordering::SeqCst);
+    s3.shared.lose_every.store(6, Ordering::SeqCst);
+    s3.shared.fail_every.store(9, Ordering::SeqCst);
+    s3.shared.stall_every.store(5, Ordering::SeqCst);
+
+    let mut notes = Vec::new();
+    for round in 0..3 {
+        let mut jobs = Vec::new();
+        for (n, m) in machines.iter().enumerate() {
+            for k in 0..4 {
+                let id = &ids[(n + k + round) % ids.len()];
+                let note = format!("note {round}-{n}-{k}.");
+                jobs.push((m, args(&["note", id, &note])));
+                notes.push((id.clone(), note));
+            }
+            jobs.push((m, args(&[["start", "close", "reopen"][(n + round) % 3], &ids[(n + round) % ids.len()]])));
+            jobs.push((m, args(&["list"])));
+        }
+        all_at_once(jobs);
+    }
+    for fault in [&s3.shared.lose_every, &s3.shared.fail_every, &s3.shared.stall_every] {
+        fault.store(0, Ordering::SeqCst);
+    }
+
+    // Every note is there, once.
+    for id in &ids {
+        let text = stored(&s3, id);
+        for (of, note) in &notes {
+            if of == id {
+                assert_eq!(text.matches(note.as_str()).count(), 1, "{note} in {id}:\n{text}");
+            }
+        }
+    }
+    // The log has no holes.
+    for (n, key) in s3.keys(&format!("{PREFIX}log/")).iter().enumerate() {
+        assert_eq!(key, &format!("{PREFIX}log/{:020}", n + 1));
+    }
+    // And one ordinary command, reading only the log, leaves every machine
+    // with exactly what's in the store.
+    for m in &machines {
+        m.run(&["list"]);
+        for id in &ids {
+            assert_eq!(m.copy(id), stored(&s3, id), "a copy of {id} was left behind");
+        }
+        assert!(!m.dir.path().join(".ledger/.cache/remote/pending").exists());
+    }
+}

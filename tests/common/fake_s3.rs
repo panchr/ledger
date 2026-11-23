@@ -8,7 +8,8 @@
 //!
 //! Faults can be switched on to see how ledger copes: a service that ignores
 //! conditional headers, answers to writes that get lost, writes that fail,
-//! and slow requests.
+//! and slow requests. Each can hit one chosen request, or keep happening
+//! every so often for a soak test.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -55,6 +56,16 @@ pub struct Shared {
     pub conflicts: AtomicUsize,
     /// Most keys a listing returns at once.
     pub page_size: AtomicUsize,
+    /// Apply every this-many-th write, then hang up instead of answering.
+    /// Zero for never.
+    pub lose_every: AtomicUsize,
+    /// Apply every this-many-th write, then answer with a 500, as S3
+    /// sometimes does. Zero for never.
+    pub fail_every: AtomicUsize,
+    /// Hold every this-many-th request for `stall_ms`. Zero for never.
+    pub stall_every: AtomicUsize,
+    /// Writes applied, for `lose_every` and `fail_every`.
+    pub writes: AtomicUsize,
 }
 
 pub struct FakeS3 {
@@ -167,8 +178,8 @@ fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         })
         .collect();
     let request = Request { method: method.to_string(), path: decode(path), query, headers, body };
-    shared.requests.fetch_add(1, Ordering::SeqCst);
-    if take_one(&shared.stall_next) {
+    let nth = shared.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if take_one(&shared.stall_next) || is_nth(nth, &shared.stall_every) {
         std::thread::sleep(Duration::from_millis(shared.stall_ms.load(Ordering::SeqCst)));
     }
     let (status, extra, body, lose) = respond(&request, shared);
@@ -298,7 +309,12 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
             };
             let tag = object.etag.clone();
             objects.insert(key.to_string(), object);
-            let lose = key.contains(shared.lose_match.lock().unwrap().as_str()) && take_one(&shared.lose_answers);
+            let nth = shared.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if is_nth(nth, &shared.fail_every) {
+                return (500, vec![], b"<Error><Code>InternalError</Code></Error>".to_vec(), false);
+            }
+            let lose = (key.contains(shared.lose_match.lock().unwrap().as_str()) && take_one(&shared.lose_answers))
+                || is_nth(nth, &shared.lose_every);
             (200, vec![("ETag".to_string(), format!("\"{tag}\""))], vec![], lose)
         }
         "DELETE" => {
@@ -307,6 +323,12 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
         }
         _ => (400, vec![], b"<Error><Code>BadRequest</Code></Error>".to_vec(), false),
     }
+}
+
+/// Is this the turn of a fault that happens every `every`-th time?
+fn is_nth(n: usize, every: &AtomicUsize) -> bool {
+    let every = every.load(Ordering::SeqCst);
+    every > 0 && n.is_multiple_of(every)
 }
 
 /// Take one from a counter, if it isn't zero yet.
