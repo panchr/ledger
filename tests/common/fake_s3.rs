@@ -8,8 +8,8 @@
 //!
 //! Faults can be switched on to see how ledger copes: a service that ignores
 //! conditional headers, answers to writes that get lost, writes that fail,
-//! and slow requests. Each can hit one chosen request, or keep happening
-//! every so often for a soak test.
+//! slow requests, and writes left in flight by a dropped connection. Each can
+//! hit one chosen request, or keep happening every so often for a soak test.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -66,6 +66,16 @@ pub struct Shared {
     pub stall_every: AtomicUsize,
     /// Writes applied, for `lose_every` and `fail_every`.
     pub writes: AtomicUsize,
+    /// Take this many of the next writes whose key contains `hold_match` and
+    /// leave them in flight: hang up at once, and apply each only when
+    /// `release_held` is called, as a request does that a dropped connection
+    /// left running. Until then, other conditional writes to its key are
+    /// answered 409, as S3 answers concurrent conditional requests.
+    pub hold_writes: AtomicUsize,
+    pub hold_match: Mutex<String>,
+    held: Mutex<Vec<Request>>,
+    /// Writes answered 409 because another to the same key was in flight.
+    pub busy: AtomicUsize,
 }
 
 pub struct FakeS3 {
@@ -128,6 +138,28 @@ impl FakeS3 {
         *self.shared.lose_match.lock().unwrap() = matching.to_string();
         self.shared.lose_answers.store(count, Ordering::SeqCst);
     }
+
+    /// Leave the next `count` writes to keys containing `matching` in flight
+    /// until `release_held`.
+    pub fn hold_writes(&self, count: usize, matching: &str) {
+        *self.shared.hold_match.lock().unwrap() = matching.to_string();
+        self.shared.hold_writes.store(count, Ordering::SeqCst);
+    }
+
+    /// Let every write that was left in flight arrive, oldest first. Each is
+    /// applied if its condition holds by now, and nobody hears the answer.
+    pub fn release_held(&self) {
+        self.shared.release_held();
+    }
+}
+
+impl Shared {
+    pub fn release_held(&self) {
+        let held: Vec<Request> = std::mem::take(&mut *self.held.lock().unwrap());
+        for request in held {
+            respond(&request, self);
+        }
+    }
 }
 
 /// Like S3's ETags for simple uploads: the same bytes always get the same one.
@@ -179,6 +211,13 @@ fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         .collect();
     let request = Request { method: method.to_string(), path: decode(path), query, headers, body };
     let nth = shared.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if request.method == "PUT"
+        && request.path.contains(shared.hold_match.lock().unwrap().as_str())
+        && take_one(&shared.hold_writes)
+    {
+        shared.held.lock().unwrap().push(request);
+        return Ok(()); // Hang up; the write is still on its way.
+    }
     if take_one(&shared.stall_next) || is_nth(nth, &shared.stall_every) {
         std::thread::sleep(Duration::from_millis(shared.stall_ms.load(Ordering::SeqCst)));
     }
@@ -197,6 +236,7 @@ fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
         204 => "No Content",
         304 => "Not Modified",
         404 => "Not Found",
+        409 => "Conflict",
         412 => "Precondition Failed",
         _ => "Error",
     };
@@ -285,6 +325,11 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
                 && !take_one(&shared.writes_left)
             {
                 return (500, vec![], b"<Error><Code>InternalError</Code></Error>".to_vec(), false);
+            }
+            let conditional = request.headers.contains_key("if-match") || request.headers.contains_key("if-none-match");
+            if conditional && shared.held.lock().unwrap().iter().any(|held| held.path == request.path) {
+                shared.busy.fetch_add(1, Ordering::SeqCst);
+                return (409, vec![], b"<Error><Code>ConditionalRequestConflict</Code></Error>".to_vec(), false);
             }
             let existing = objects.get(key);
             if !ignore {

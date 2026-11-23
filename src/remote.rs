@@ -73,10 +73,16 @@
 //!
 //! A save whose answer is lost can't tell a 412 caused by its own retry from
 //! one caused by someone else, and making the change again would make it
-//! twice. So each save has a random name, and each version carries the names
-//! of the last few saves it includes in its metadata (`x-amz-meta-ledger-saves`),
+//! twice. So each change has a random name, and each version carries the names
+//! of the last few changes it includes in its metadata (`x-amz-meta-ledger-saves`),
 //! passed on by every save. A save that finds its own name in the current
 //! version is done, however many saves have landed on top of it since.
+//!
+//! The name belongs to the change, not to one request: every try at saving
+//! the change carries it. A request can still be on its way after ledger has
+//! given up on it (the connection dropped, and the store answers 409 to the
+//! retries because that first write is still in progress), and when it lands
+//! it has to be recognised by whichever try comes next.
 //!
 //! After a save lands, ledger appends a log entry. Log numbers are taken with
 //! `If-None-Match: *`, so two clients can never take the same one, and a
@@ -130,6 +136,9 @@ const MAX_THREADS: usize = 32;
 /// that could land while another save's lost answer is retried; 16 short
 /// names fit easily in S3's 2 KB of metadata.
 const HISTORY: usize = 16;
+/// How many more times to try creating an issue whose key the store says is
+/// being written, before giving up. Each try takes about a second.
+const BUSY_PATIENCE: usize = 8;
 
 const MARKDOWN: &str = "text/markdown; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -734,8 +743,9 @@ impl Remote {
 
     /// Save one issue, if it's still at version `base` (or, with no base,
     /// if there's no issue with its ID yet). `seen` lists every version of
-    /// the issue the caller has seen, `base` included.
-    pub fn put_issue(&self, id: &str, text: &str, base: Option<&str>, seen: &[String]) -> Result<Saved> {
+    /// the issue the caller has seen, `base` included. `name` is the change's
+    /// name (see `new_name`): the same for every try at saving one change.
+    pub fn put_issue(&self, id: &str, text: &str, base: Option<&str>, seen: &[String], name: &str) -> Result<Saved> {
         self.add_pending(&[id])?;
         let key = self.issue_key(id);
         let condition = match base {
@@ -745,23 +755,27 @@ impl Remote {
         let history = base
             .and_then(|base| self.loaded.lock().unwrap().get(id).filter(|k| k.etag == base).map(|k| k.saves.clone()))
             .unwrap_or_default();
-        let token = new_token();
-        let saves = with_save(&token, &history);
-        let (etag, text, saves, newer) =
-            match self.client.put_saving(&key, text.as_bytes(), condition, MARKDOWN, &saves)? {
-                Put::Done(etag) => (etag, text.to_string(), saves, false),
+        let saves = with_save(name, &history);
+        let mut waited = 0;
+        let (etag, text, saves, newer) = loop {
+            let put = self.client.put_saving(&key, text.as_bytes(), condition, MARKDOWN, &saves)?;
+            let busy = matches!(put, Put::Busy);
+            match put {
+                Put::Done(etag) => break (etag, text.to_string(), saves, false),
                 Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
-                    // This save is in there: its answer was lost, the retry ran
-                    // into it, and maybe others have saved on top since. Or
-                    // someone else made the very same change. Either way, done.
+                    // This change is in there: an earlier request for it
+                    // landed after all (its answer was lost, or it was still
+                    // on its way), and maybe others have saved on top since.
+                    // Or someone else made the very same change. Either way,
+                    // done.
                     Get::Found(object)
                         if !object.body.is_empty()
-                            && (includes(&object.saves, &token) || object.body == text.as_bytes()) =>
+                            && (includes(&object.saves, name) || object.body == text.as_bytes()) =>
                     {
                         let newer = object.body != text.as_bytes();
                         let current =
                             String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
-                        (object.etag, current, object.saves, newer)
+                        break (object.etag, current, object.saves, newer);
                     }
                     Get::Found(object) if !object.body.is_empty() => {
                         let text = String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
@@ -769,12 +783,27 @@ impl Remote {
                         self.loaded.lock().unwrap().insert(id.to_string(), known);
                         return Ok(Saved::Changed { text, etag: object.etag });
                     }
+                    // A new issue's key is still free, yet a write to it is
+                    // in progress. That's most likely this change's own first
+                    // request, left running by a dropped connection. Taking
+                    // another ID now would leave two issues once it lands,
+                    // so wait for it to settle.
+                    Get::NotFound if busy && base.is_none() && waited < BUSY_PATIENCE => waited += 1,
+                    // Still not settled. The save stays pending, so if it
+                    // does land, a later command announces it.
+                    Get::NotFound if busy && base.is_none() => bail!(
+                        "{} kept answering that another write to {id} was in progress, so it isn't known whether \
+                         {id} was created\nhint: run `ledger show {id}` in a minute, and create the issue again if it \
+                         isn't there",
+                        self.host
+                    ),
                     _ => {
                         self.drop_pending(&[id])?;
                         return Ok(Saved::Gone);
                     }
                 },
-            };
+            }
+        };
         let known = Known { etag: etag.clone(), saves: saves.clone() };
         self.loaded.lock().unwrap().insert(id.to_string(), known);
         self.after_save(&[Written { id, etag: &etag, text: &text, saves: &saves, seen }])?;
@@ -791,7 +820,7 @@ impl Remote {
     pub fn reserve(&self, ids: &[String]) -> Result<Reserved> {
         let results = in_parallel(ids, |id| -> Result<Option<String>> {
             let key = self.issue_key(id);
-            let token = new_token();
+            let token = new_name();
             Ok(match self.client.put_saving(&key, b"", Condition::Create, MARKDOWN, &token)? {
                 Put::Done(etag) => Some(etag),
                 // Taken, unless it was this very reservation whose answer was
@@ -822,7 +851,7 @@ impl Remote {
         self.add_pending(&ids)?;
         let results = in_parallel(items, |(id, text, reservation)| -> Result<Known> {
             let key = self.issue_key(id);
-            let token = new_token();
+            let token = new_name();
             let saves = with_save(&token, "");
             match self.client.put_saving(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN, &saves)? {
                 Put::Done(etag) => Ok(Known { etag, saves }),
@@ -889,7 +918,7 @@ impl Remote {
         self.add_pending(&ids)?;
         let results = in_parallel(items, |(id, text)| -> Result<Outcome> {
             let key = self.issue_key(id);
-            let token = new_token();
+            let token = new_name();
             let saves = with_save(&token, "");
             Ok(match self.client.put_saving(&key, text.as_bytes(), Condition::Create, MARKDOWN, &saves)? {
                 Put::Done(etag) => Outcome::Copied(text.clone(), Known { etag, saves }),
@@ -1196,8 +1225,8 @@ fn hole_is_old(after: &LogEntry, date: Option<Timestamp>) -> bool {
     after.last_modified.is_none_or(|then| now.as_second() - then.as_second() > HOLE_PATIENCE.as_secs() as i64)
 }
 
-/// A random name for one save, for its version's history.
-fn new_token() -> String {
+/// A random name for one change, for the history of the version it makes.
+pub fn new_name() -> String {
     (0..12)
         .map(|_| {
             let n = fastrand::u8(0..36);
@@ -1410,21 +1439,23 @@ mod tests {
         let first = ours_a.version.clone().unwrap();
         // A saves. Then another machine saves on top of that.
         ours_a.add_note("2026-11-21T00:00:00Z", "from A");
-        let saved = a.put_issue("t-1", &ours_a.to_file_string(), Some(&first), std::slice::from_ref(&first));
+        let saved =
+            a.put_issue("t-1", &ours_a.to_file_string(), Some(&first), std::slice::from_ref(&first), &new_name());
         assert!(matches!(saved.unwrap(), Saved::Done { newer: None, .. }));
         s3.put("p/issues/t-1.md", ours_a.to_file_string().replace("priority: 2", "priority: 1").as_bytes());
         // B runs into that, and saves on top of it. The copy here was A's
         // version, which B never saw; it must end up as B's.
         ours_b.add_note("2026-11-21T00:00:01Z", "from B");
+        let name = new_name();
         let Saved::Changed { text, etag } =
-            b.put_issue("t-1", &ours_b.to_file_string(), Some(&first), std::slice::from_ref(&first)).unwrap()
+            b.put_issue("t-1", &ours_b.to_file_string(), Some(&first), std::slice::from_ref(&first), &name).unwrap()
         else {
             panic!("B should have run into the other machine's save");
         };
         let mut fresh = Issue::parse(&text, path.clone(), None).unwrap();
         fresh.add_note("2026-11-21T00:00:01Z", "from B");
         let mine = fresh.to_file_string();
-        let saved = b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()]).unwrap();
+        let saved = b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()], &name).unwrap();
         assert!(matches!(saved, Saved::Done { newer: None, .. }));
         assert_eq!(fs::read_to_string(&path).unwrap(), mine);
     }
@@ -1457,6 +1488,74 @@ mod tests {
         store.update(&mut second, close).unwrap();
         let text = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap();
         assert!(text.contains("from someone else"), "their note was lost:\n{text}");
+    }
+
+    fn stored(s3: &FakeS3, id: &str) -> String {
+        String::from_utf8(s3.get(&format!("p/issues/{id}.md")).unwrap().body).unwrap()
+    }
+
+    #[test]
+    fn a_change_whose_first_request_lands_late_is_made_once() {
+        let s3 = FakeS3::start();
+        let (_ours, store) = project(&s3);
+        let (_theirs, other) = project(&s3);
+        let mut new = issue(&store, "t-1", &[]);
+        store.create(&mut new).unwrap();
+        other.remote().unwrap().sync(false).unwrap();
+        let mut mine = store.load_one("t-1").unwrap();
+        // The connection drops with the save still on its way, and the store
+        // answers every retry that another write to the issue is in progress.
+        s3.hold_writes(1, "issues/t-1.md");
+        let mut runs = 0;
+        store
+            .update(&mut mine, |i| {
+                runs += 1;
+                if runs == 2 {
+                    // Having given up on that request and read the issue
+                    // again, unchanged, this is the second try. Just before
+                    // it goes out, the first request lands after all, and
+                    // someone else saves on top of it.
+                    s3.release_held();
+                    let mut theirs = other.load_one("t-1").unwrap();
+                    other
+                        .update(&mut theirs, |i| {
+                            i.add_note("2026-11-23T00:00:01Z", "from someone else");
+                            Ok(true)
+                        })
+                        .unwrap();
+                }
+                i.add_note("2026-11-23T00:00:00Z", "mine");
+                Ok(true)
+            })
+            .unwrap();
+        let text = stored(&s3, "t-1");
+        assert!(text.contains("from someone else"), "{text}");
+        assert_eq!(text.matches("mine").count(), 1, "the note was added twice:\n{text}");
+    }
+
+    #[test]
+    fn a_new_issue_whose_first_request_lands_late_is_created_once() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        // The connection drops with the create still on its way, and the
+        // store answers every retry that another write to the key is in
+        // progress. It lands a moment after ledger has run out of retries.
+        s3.hold_writes(1, "issues/t-1.md");
+        let shared = s3.shared.clone();
+        let lands_late = std::thread::spawn(move || {
+            while shared.busy.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            shared.release_held();
+        });
+        let mut new = issue(&store, "t-1", &[]);
+        store.create(&mut new).unwrap();
+        lands_late.join().unwrap();
+        let made: Vec<String> =
+            s3.keys("p/issues/").into_iter().filter(|key| !s3.get(key).unwrap().body.is_empty()).collect();
+        assert_eq!(made, ["p/issues/t-1.md"], "the issue was created twice");
+        assert_eq!(new.id(), "t-1");
     }
 
     #[test]

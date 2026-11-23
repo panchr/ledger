@@ -54,11 +54,19 @@ retried, and if the first try actually landed, the retry gets a 412 that looks
 just like someone else's save. Making the change again would make it twice: a
 note added twice, or an edit reported as a conflict with itself.
 
-So each save gets a random name, and each version of an issue carries the
-names of the last 16 saves it includes, in its metadata
+So each change gets a random name, and each version of an issue carries the
+names of the last 16 changes it includes, in its metadata
 (`x-amz-meta-ledger-saves`). Every save passes the list on. After a 412, a
 save looks for its own name in the current version, and if it's there, the
 save is done, however many others have landed on top of it since.
+
+The name belongs to the change, not to one request. A request can still be on
+its way after ledger has given up on it: the connection dropped, and S3 answers
+the retries with 409 because that first write is still in progress. When it
+lands, the next try has to recognise it, so every try at one change carries
+the same name. For the same reason, a new issue whose key is busy but still
+empty is waited for rather than given another ID, which would leave two
+issues once the first request landed.
 
 ### Relationships are stored on one side
 
