@@ -447,7 +447,9 @@ impl Remote {
                     // Another command started over for a different store.
                     return Ok(synced);
                 }
-                let mut etags = self.read_etags();
+                // With nothing to write down, which is every command that
+                // finds the log quiet, there's no need to read every version.
+                let mut etags = if fetched.is_empty() { HashMap::new() } else { self.read_etags() };
                 let mut changed = false;
                 let mut removed = HashSet::new();
                 for f in fetched {
