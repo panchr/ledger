@@ -54,11 +54,19 @@ retried, and if the first try actually landed, the retry gets a 412 that looks
 just like someone else's save. Making the change again would make it twice: a
 note added twice, or an edit reported as a conflict with itself.
 
-So each save gets a random name, and each version of an issue carries the
-names of the last 16 saves it includes, in its metadata
+So each change gets a random name, and each version of an issue carries the
+names of the last 16 changes it includes, in its metadata
 (`x-amz-meta-ledger-saves`). Every save passes the list on. After a 412, a
 save looks for its own name in the current version, and if it's there, the
 save is done, however many others have landed on top of it since.
+
+The name belongs to the change, not to one request. A request can still be on
+its way after ledger has given up on it: the connection dropped, and S3 answers
+the retries with 409 because that first write is still in progress. When it
+lands, the next try has to recognise it, so every try at one change carries
+the same name. For the same reason, a new issue whose key is busy but still
+empty is waited for rather than given another ID, which would leave two
+issues once the first request landed.
 
 ### Relationships are stored on one side
 
@@ -121,6 +129,17 @@ any that were taken, and only then fills them in, so references between the
 new issues are always right. If any can't be written, the ones that were are
 emptied again, so running the import again never creates them twice.
 
+That has to hold when the import can't undo itself: the network drops halfway,
+or the command is killed. So before anything is sent, each new issue is noted
+in the `pending` file with the name it will be written under. A command that
+finds such notes left behind, by an import that gave up or one that's clearly
+no longer running, empties whichever of those issues were written, before it
+does anything else. A request that got no answer may still land a little
+later, so its note is kept until it's too old for that: the next command looks
+for the issue, every import looks before it starts, and there's one last look
+at the end. Once every issue of the import is written, the notes turn into
+ordinary pending saves, which are announced rather than taken back.
+
 ## The local copy
 
 `.ledger/.cache/remote/` holds a copy of every issue, read by the same code as
@@ -130,7 +149,15 @@ command work unchanged.
 Several commands on one machine can run at once, so the copy has a lock. It's
 only held while writing files, never while waiting on the network, so one slow
 request never holds up another command. Every file in the copy is replaced
-whole, so reading needs no lock.
+whole or only added to, so reading needs no lock.
+
+Which version each copy is lives in a table, `etags`, sorted by ID. A save or
+a sync changes a handful of issues out of what may be a hundred thousand, so
+the change is added to a small file beside it, `etags.recent`, and one issue
+is found by binary search. The table is only written again once the recent
+changes pass 128 KB. With that, `ledger note` on 100,000 issues takes 6 to
+7 ms, close to the 4 ms of a local project; rewriting the table on every save
+took 90 ms.
 
 Since requests go out without the lock, two commands can fetch the same issue
 at once and get different versions back. Each answer is only written if the

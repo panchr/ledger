@@ -1,6 +1,6 @@
 ---
 id: led-9nka
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-11-23T01:02:03Z
@@ -30,3 +30,9 @@ Pick the name once in `Store::update` and `Store::create` and hand it to `Remote
 ## Acceptance Criteria
 
 A test with the fake S3 holding a save back, answering the retry with 409 and then letting another save through, ends with the note in the issue exactly once.
+
+## Notes
+
+**2026-11-23T02:35:06Z**
+
+Reproduced with the fake S3 holding the first request in flight and answering the retries 409: the note was added twice, and a new issue was created under two IDs. AWS documents 409 for concurrent If-Match writes too, so this isn't limited to other services.

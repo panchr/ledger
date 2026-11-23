@@ -1,6 +1,6 @@
 ---
 id: led-d1pg
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-11-23T01:02:19Z
@@ -24,3 +24,9 @@ Options, cheapest first: append changed lines and compact now and then, as the i
 ## Acceptance Criteria
 
 `ledger note` at 100,000 issues spends under 5 ms on the local copy, measured with `LEDGER_TRACE=1`.
+
+## Notes
+
+**2026-11-23T02:35:06Z**
+
+Changes now go to a small etags.recent file and one issue is found by binary search. At 100,000 issues a note went from 92 ms to about 7 ms, with 1.5 ms of that after the sync.

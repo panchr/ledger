@@ -31,7 +31,7 @@ use rayon::prelude::*;
 
 use crate::config::Config;
 use crate::issue::Issue;
-use crate::remote::{Remote, Saved};
+use crate::remote::{self, Remote, Saved};
 
 pub const LEDGER_DIR: &str = ".ledger";
 pub const ISSUES_DIR: &str = "issues";
@@ -254,9 +254,13 @@ impl Store {
         // issue, so a copy that's out of date can never be saved as if it
         // were the latest.
         let mut seen: Vec<String> = issue.version.iter().cloned().collect();
+        // One name for the change, however many tries it takes: a try whose
+        // request lands late is then recognised by the next one, instead of
+        // the change being made again on top of it.
+        let name = remote::new_name();
         for _ in 0..MAX_SAVE_ATTEMPTS {
             let text = issue.to_file_string();
-            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen)? {
+            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen, &name)? {
                 Saved::Done { etag, newer } => {
                     // The store already has a later version that includes
                     // this change; show that one.
@@ -295,9 +299,10 @@ impl Store {
             return self.save(issue);
         };
         let mut tried = HashSet::new();
+        let name = remote::new_name();
         for _ in 0..MAX_SAVE_ATTEMPTS {
             tried.insert(issue.id().to_string());
-            match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[])? {
+            match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[], &name)? {
                 Saved::Done { etag, .. } => {
                     issue.version = Some(etag);
                     return Ok(());
