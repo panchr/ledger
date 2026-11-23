@@ -129,6 +129,17 @@ any that were taken, and only then fills them in, so references between the
 new issues are always right. If any can't be written, the ones that were are
 emptied again, so running the import again never creates them twice.
 
+That has to hold when the import can't undo itself: the network drops halfway,
+or the command is killed. So before anything is sent, each new issue is noted
+in the `pending` file with the name it will be written under. A command that
+finds such notes left behind, by an import that gave up or one that's clearly
+no longer running, empties whichever of those issues were written, before it
+does anything else. A request that got no answer may still land a little
+later, so its note is kept until it's too old for that: the next command looks
+for the issue, every import looks before it starts, and there's one last look
+at the end. Once every issue of the import is written, the notes turn into
+ordinary pending saves, which are announced rather than taken back.
+
 ## The local copy
 
 `.ledger/.cache/remote/` holds a copy of every issue, read by the same code as

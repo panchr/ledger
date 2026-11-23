@@ -1,6 +1,6 @@
 ---
 id: led-g3mn
-status: open
+status: closed
 deps: []
 links: []
 created: 2026-11-23T01:02:19Z
@@ -27,3 +27,9 @@ Treat a write with an unknown outcome as possibly written: read the issue back b
 ## Acceptance Criteria
 
 With the fake S3 dropping answers and failing requests during `ledger import`, the store ends with either every imported issue or none, and the local copy agrees with the store after the command returns.
+
+## Notes
+
+**2026-11-23T02:35:06Z**
+
+Reproduced the first three, and fixed them with notes in the pending file that let a later command take a half-written import back. IDs reserved for a failed import still stay taken, which only costs a few names.

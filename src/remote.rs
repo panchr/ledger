@@ -30,8 +30,10 @@
 //! etags.recent     and what changed since that was written (see `versions.rs`).
 //! state            Where the copy came from, how far through the log it's read,
 //!                  and when it last listed every issue.
-//! pending          Saves that may not be in the log yet (normally absent).
+//! pending          Saves that may not be in the log yet, and new issues whose
+//!                  batch isn't finished (normally absent).
 //! lock             Held while anything here changes.
+//! tidying          Held by the one command taking back an unfinished batch.
 //! ```
 //!
 //! Every file here is replaced whole (written to a temp file, then renamed),
@@ -94,6 +96,26 @@
 //! cursor also stops before a hole younger than that, so the entry that fills
 //! it is still read.
 //!
+//! # Creating many issues at once
+//!
+//! An import is all or nothing. Every ID is reserved first, with an empty
+//! object, and then every issue is written over its reservation. Before any
+//! of that is sent, each new issue is noted in `pending` with the name it
+//! will be written under. If the batch can't finish, whatever was written is
+//! emptied again: by the command itself if it can reach the store, and
+//! otherwise by the next command that can, which finds the notes. That
+//! covers a network that drops halfway, and a command that's killed. A
+//! request that got no answer may still land later, so its note is kept
+//! until it's too old for that: the next command looks for the issue, every
+//! import looks before it starts, and there's one last look at the end. Once
+//! every issue is written the notes become ordinary pending saves, which are
+//! announced rather than taken back.
+//!
+//! A command that takes a batch back first marks its notes as given up on,
+//! and a batch only counts as written if its notes are still its own. So a
+//! batch that was only slow, not dead, can't go on to announce issues that
+//! another command is emptying: it finds its notes taken, and fails cleanly.
+//!
 //! # Why a log and not one manifest object
 //!
 //! A single object listing every issue's ETag would have to be rewritten, in
@@ -139,6 +161,9 @@ const HISTORY: usize = 16;
 /// How many more times to try creating an issue whose key the store says is
 /// being written, before giving up. Each try takes about a second.
 const BUSY_PATIENCE: usize = 8;
+/// The most new issues of unfinished batches one ordinary command takes back
+/// before getting on with its own work. The next command carries on.
+const TIDY_AT_ONCE: usize = 512;
 
 const MARKDOWN: &str = "text/markdown; charset=utf-8";
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -195,6 +220,56 @@ struct State {
     /// When the copy was last brought up to date (Unix seconds).
     #[serde(default)]
     synced_at: i64,
+}
+
+/// A save that may not be in the log yet, as noted in the `pending` file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Pending {
+    id: String,
+    /// The process making the save, or `GIVEN_UP` or `LOOKED_AT` once it
+    /// has given up on it.
+    pid: u32,
+    /// When it started (Unix seconds).
+    at: i64,
+    /// For a new issue in a batch that isn't finished yet: the name it's
+    /// written under. If the batch never finishes, the issue is emptied
+    /// again rather than announced.
+    new: Option<String>,
+}
+
+/// In place of a process ID: the command writing a new issue gave up without
+/// knowing whether it was written, so the next command should look.
+const GIVEN_UP: u32 = 0;
+
+/// In place of a process ID: a later command looked as well, and the issue
+/// wasn't there. Worth one last look when the note is old, and before an
+/// import. (No ledger command ever runs as process 0 or 1.)
+const LOOKED_AT: u32 = 1;
+
+impl Pending {
+    /// Is this the note for a new issue written under one of `names`?
+    fn is_new(&self, names: &HashSet<&str>) -> bool {
+        self.new.as_deref().is_some_and(|name| names.contains(name))
+    }
+}
+
+/// What became of a new issue that was taken back.
+enum TakenBack {
+    /// It was there, and now it's empty again (with this ETag).
+    Emptied(String),
+    /// It isn't there.
+    Absent,
+    /// Someone else has saved it since, so it stays. Its text and version.
+    Kept(String, Known),
+}
+
+/// How writing one new issue of a batch went.
+enum Filled {
+    Landed(Known),
+    /// The store turned it down or failed, and said so.
+    Refused(anyhow::Error),
+    /// No answer, so it may have been written, or may yet be.
+    Unsure(anyhow::Error),
 }
 
 /// One save to record locally and announce.
@@ -845,52 +920,60 @@ impl Remote {
     /// Fill in reserved IDs: `(id, text, the reservation's etag)` each. Every
     /// issue is written before any is announced, in one log entry. If any
     /// can't be written, the others are emptied again, so that trying again
-    /// doesn't create them twice.
+    /// doesn't create them twice (see "Creating many issues at once").
     pub fn fill(&self, items: &[(String, String, String)]) -> Result<()> {
+        // Whatever an earlier batch left half-made goes first, all of it:
+        // this may be the same import run again, and nothing should end up
+        // made twice.
+        self.take_back_unfinished(true)?;
         let ids: Vec<&str> = items.iter().map(|(id, _, _)| id.as_str()).collect();
-        self.add_pending(&ids)?;
-        let results = in_parallel(items, |(id, text, reservation)| -> Result<Known> {
-            let key = self.issue_key(id);
-            let token = new_name();
-            let saves = with_save(&token, "");
-            match self.client.put_saving(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN, &saves)? {
-                Put::Done(etag) => Ok(Known { etag, saves }),
-                Put::PreconditionFailed | Put::Busy => match self.client.get(&key, None)? {
-                    Get::Found(object) if includes(&object.saves, &token) || object.body == text.as_bytes() => {
-                        Ok(Known { etag: object.etag, saves: object.saves })
-                    }
-                    _ => bail!("{id} changed while it was being created, so it wasn't written"),
-                },
-            }
+        let names: Vec<String> = items.iter().map(|_| new_name()).collect();
+        self.add_pending_new(&ids, &names)?;
+        let order: Vec<usize> = (0..items.len()).collect();
+        let filled = in_parallel(&order, |&n| {
+            let (id, text, reservation) = &items[n];
+            self.fill_one(id, text, reservation, &names[n])
         });
-        let mut landed = Vec::with_capacity(items.len());
-        let mut first_error = None;
-        for (item, result) in items.iter().zip(results) {
-            match result {
-                Ok(known) => landed.push((item, known)),
-                Err(e) => {
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-        let Some(error) = first_error else {
-            let written: Vec<Written> = landed
+        // Once every issue is written, the batch is made: if this command
+        // stops before the log entry, a later one announces it instead of
+        // undoing it. Unless another command has taken this one for dead
+        // and started on that already.
+        let all_landed = filled.iter().all(|f| matches!(f, Filled::Landed(_)));
+        if all_landed && self.commit_pending(&names)? {
+            let written: Vec<Written> = items
                 .iter()
-                .map(|((id, text, _), k)| Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] })
+                .zip(&filled)
+                .filter_map(|((id, text, _), f)| match f {
+                    Filled::Landed(k) => Some(Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] }),
+                    _ => None,
+                })
                 .collect();
             return self.after_save(&written);
-        };
+        }
 
-        // All or nothing: empty the ones that were written.
-        let undone = in_parallel(&landed, |((id, _, _), k)| {
-            self.client.put(&self.issue_key(id), b"", Condition::Match(&k.etag), MARKDOWN)
-        });
-        let mut kept = Vec::new();
+        // All or nothing: take back whatever was written.
+        let taken_back = in_parallel(&order, |&n| self.take_back(&items[n].0, &names[n]));
         let mut emptied = String::new();
-        for (((id, text, _), k), result) in landed.iter().zip(undone) {
-            match result {
-                Ok(Put::Done(etag)) => emptied.push_str(&format!("{id} {etag}\n")),
-                _ => kept.push(Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] }),
+        let mut settled = HashSet::new();
+        let mut unsettled = HashSet::new();
+        let mut kept = Vec::new();
+        let mut first_error = None;
+        for (((id, name), filled), taken_back) in ids.iter().zip(&names).zip(filled).zip(taken_back) {
+            let unsure = matches!(filled, Filled::Unsure(_));
+            if let Filled::Refused(e) | Filled::Unsure(e) = filled {
+                first_error.get_or_insert(e);
+            }
+            match taken_back {
+                Ok(TakenBack::Emptied(etag)) => {
+                    emptied.push_str(&format!("{id} {etag}\n"));
+                    settled.insert(name.as_str());
+                }
+                // A request that got no answer may still land, so that one
+                // is looked at again later.
+                Ok(TakenBack::Absent) if unsure => _ = unsettled.insert(name.as_str()),
+                Ok(TakenBack::Absent) => _ = settled.insert(name.as_str()),
+                Ok(TakenBack::Kept(text, known)) => kept.push((*id, name.as_str(), text, known)),
+                Err(_) => _ = unsettled.insert(name.as_str()),
             }
         }
         if !emptied.is_empty() {
@@ -898,13 +981,93 @@ impl Remote {
             // there; best effort.
             let _ = self.append_log(&emptied, self.read_state().seq);
         }
-        self.after_save(&kept)?;
-        self.drop_pending(&ids)?;
-        if kept.is_empty() {
-            return Err(error.context("couldn't create the new issues, so none of them were saved"));
+        let kept_names: HashSet<&str> = kept.iter().map(|(_, name, _, _)| *name).collect();
+        let (pid, now) = (std::process::id(), Timestamp::now().as_second());
+        self.change_pending(|pending| {
+            pending.retain(|p| !p.is_new(&settled));
+            for p in pending.iter_mut() {
+                if p.is_new(&unsettled) {
+                    // Given up on, as of now: the next command needn't wait
+                    // before looking into it.
+                    (p.pid, p.at) = (GIVEN_UP, now);
+                } else if p.is_new(&kept_names) {
+                    // Someone else's issue too by now, so it's a save to
+                    // announce like any other.
+                    (p.pid, p.at, p.new) = (pid, now, None);
+                }
+            }
+            true
+        })?;
+        if !kept.is_empty() {
+            let written: Vec<Written> = kept
+                .iter()
+                .map(|(id, _, text, k)| Written { id, etag: &k.etag, text, saves: &k.saves, seen: &[] })
+                .collect();
+            self.after_save(&written)?;
         }
-        let names: Vec<&str> = kept.iter().map(|w| w.id).collect();
-        Err(error.context(format!("couldn't create every new issue, but these were saved: {}", names.join(", "))))
+        let error = first_error.unwrap_or_else(|| {
+            anyhow!("it ran for so long that another ledger command took it for abandoned and undid it")
+        });
+        Err(error.context(if !kept.is_empty() {
+            let ids: Vec<&str> = kept.iter().map(|(id, _, _, _)| *id).collect();
+            format!("couldn't create every new issue, but these were saved: {}", ids.join(", "))
+        } else if !unsettled.is_empty() {
+            "couldn't create the new issues, and couldn't check that none of them were written. The next command \
+             that reaches the store takes back any that were, so it's safe to run this one again"
+                .to_string()
+        } else {
+            "couldn't create the new issues, so none of them were saved".to_string()
+        }))
+    }
+
+    /// Write one new issue of a batch over its reservation.
+    fn fill_one(&self, id: &str, text: &str, reservation: &str, name: &str) -> Filled {
+        let key = self.issue_key(id);
+        let saves = with_save(name, "");
+        let unanswered = |e: anyhow::Error| if s3::is_unreachable(&e) { Filled::Unsure(e) } else { Filled::Refused(e) };
+        let put = match self.client.put_saving(&key, text.as_bytes(), Condition::Match(reservation), MARKDOWN, &saves) {
+            Ok(put) => put,
+            Err(e) => return unanswered(e),
+        };
+        let busy = match put {
+            Put::Done(etag) => return Filled::Landed(Known { etag, saves }),
+            Put::PreconditionFailed => false,
+            Put::Busy => true,
+        };
+        match self.client.get(&key, None) {
+            // This very write, whose answer was lost.
+            Ok(Get::Found(object)) if includes(&object.saves, name) || object.body == text.as_bytes() => {
+                Filled::Landed(Known { etag: object.etag, saves: object.saves })
+            }
+            // Another write to the key is in progress, most likely this
+            // one's first request, which may still land.
+            Ok(_) if busy => Filled::Unsure(anyhow!("{} was too busy to take {id}", self.host)),
+            Ok(_) => Filled::Refused(anyhow!("{id} changed while it was being created, so it wasn't written")),
+            Err(e) => unanswered(e),
+        }
+    }
+
+    /// Take back a new issue that was written under `name` in a batch that
+    /// didn't finish: empty it, unless someone else has saved it since.
+    fn take_back(&self, id: &str, name: &str) -> Result<TakenBack> {
+        let key = self.issue_key(id);
+        for _ in 0..3 {
+            let object = match self.client.get(&key, None)? {
+                Get::Found(object) if !object.body.is_empty() && includes(&object.saves, name) => object,
+                _ => return Ok(TakenBack::Absent),
+            };
+            if object.saves.split(',').next() != Some(name) {
+                let text = String::from_utf8(object.body).with_context(|| format!("{key} isn't UTF-8 text"))?;
+                return Ok(TakenBack::Kept(text, Known { etag: object.etag, saves: object.saves }));
+            }
+            match self.client.put(&key, b"", Condition::Match(&object.etag), MARKDOWN)? {
+                Put::Done(etag) => return Ok(TakenBack::Emptied(etag)),
+                // The answer to an earlier try was lost, or someone saved it
+                // this instant. Look again.
+                Put::PreconditionFailed | Put::Busy => {}
+            }
+        }
+        bail!("{id} kept changing while ledger tried to take it back")
     }
 
     /// Copy issues into the store, each only if its ID is free.
@@ -1067,18 +1230,24 @@ impl Remote {
         self.versions.record(&changes)
     }
 
-    /// Pending saves: `(id, pid, unix seconds)` each.
-    fn read_pending(&self) -> Vec<(String, u32, i64)> {
+    /// The `pending` file: one `<id> <pid> <unix seconds> [<name>]` line per
+    /// save.
+    fn read_pending(&self) -> Vec<Pending> {
         let text = fs::read_to_string(self.dir.join("pending")).unwrap_or_default();
         text.lines()
             .filter_map(|line| {
                 let mut parts = line.split(' ');
-                Some((parts.next()?.to_string(), parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+                Some(Pending {
+                    id: parts.next()?.to_string(),
+                    pid: parts.next()?.parse().ok()?,
+                    at: parts.next()?.parse().ok()?,
+                    new: parts.next().map(String::from),
+                })
             })
             .collect()
     }
 
-    fn write_pending(&self, pending: &[(String, u32, i64)]) -> Result<()> {
+    fn write_pending(&self, pending: &[Pending]) -> Result<()> {
         let path = self.dir.join("pending");
         if pending.is_empty() {
             return match fs::remove_file(&path) {
@@ -1086,23 +1255,75 @@ impl Remote {
                 _ => Ok(()),
             };
         }
-        let text: String = pending.iter().map(|(id, pid, at)| format!("{id} {pid} {at}\n")).collect();
+        let mut text = String::new();
+        for p in pending {
+            text.push_str(&format!("{} {} {}", p.id, p.pid, p.at));
+            if let Some(name) = &p.new {
+                text.push(' ');
+                text.push_str(name);
+            }
+            text.push('\n');
+        }
         write_atomic(&path, text.as_bytes())
+    }
+
+    /// Change the `pending` file, under the lock. `change` says whether it
+    /// changed anything.
+    fn change_pending(&self, change: impl FnOnce(&mut Vec<Pending>) -> bool) -> Result<()> {
+        let _held = self.lock(true)?;
+        let mut pending = self.read_pending();
+        if change(&mut pending) { self.write_pending(&pending) } else { Ok(()) }
     }
 
     /// Note that saves to `ids` are starting, before anything is sent. If this
     /// process dies between the save and its log entry, a later command
     /// writes the entry instead.
     fn add_pending(&self, ids: &[&str]) -> Result<()> {
-        let _held = self.lock(true)?;
-        let mut pending = self.read_pending();
-        let (pid, now) = (std::process::id(), Timestamp::now().as_second());
-        for id in ids {
-            if !pending.iter().any(|(p, by, _)| p == id && *by == pid) {
-                pending.push((id.to_string(), pid, now));
+        let (pid, at) = (std::process::id(), Timestamp::now().as_second());
+        self.change_pending(|pending| {
+            let noted: HashSet<String> = pending.iter().filter(|p| p.pid == pid).map(|p| p.id.clone()).collect();
+            for id in ids.iter().filter(|id| !noted.contains(**id)) {
+                pending.push(Pending { id: id.to_string(), pid, at, new: None });
             }
-        }
-        self.write_pending(&pending)
+            true
+        })
+    }
+
+    /// Note that a batch of new issues is about to be written, each under
+    /// its name. If the batch never finishes, a later command empties the
+    /// ones that were written.
+    fn add_pending_new(&self, ids: &[&str], names: &[String]) -> Result<()> {
+        // A big batch gets longer before it's taken for dead: about a second
+        // for every round of requests it needs.
+        let at = Timestamp::now().as_second() + (ids.len() / MAX_THREADS) as i64;
+        let pid = std::process::id();
+        self.change_pending(|pending| {
+            for (id, name) in ids.iter().zip(names) {
+                pending.push(Pending { id: id.to_string(), pid, at, new: Some(name.clone()) });
+            }
+            true
+        })
+    }
+
+    /// Every new issue written under `names` has landed, so their batch is
+    /// made: from now on they're saves to announce, not issues to take back.
+    /// False if another command has started taking the batch back, in which
+    /// case it isn't made after all.
+    fn commit_pending(&self, names: &[String]) -> Result<bool> {
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let (pid, now) = (std::process::id(), Timestamp::now().as_second());
+        let mut made = false;
+        self.change_pending(|pending| {
+            if pending.iter().filter(|p| p.pid == pid && p.is_new(&names)).count() != names.len() {
+                return false;
+            }
+            for p in pending.iter_mut().filter(|p| p.is_new(&names)) {
+                (p.at, p.new) = (now, None);
+            }
+            made = true;
+            true
+        })?;
+        Ok(made)
     }
 
     /// This process is done with saves to `ids`.
@@ -1110,34 +1331,129 @@ impl Remote {
         if ids.is_empty() {
             return Ok(());
         }
-        let _held = self.lock(true)?;
-        let mut pending = self.read_pending();
         let pid = std::process::id();
-        let before = pending.len();
-        pending.retain(|(id, by, _)| !(*by == pid && ids.contains(&id.as_str())));
-        if pending.len() == before {
-            return Ok(());
-        }
-        self.write_pending(&pending)
+        let ids: HashSet<&str> = ids.iter().copied().collect();
+        self.change_pending(|pending| {
+            let before = pending.len();
+            pending.retain(|p| !(p.pid == pid && p.new.is_none() && ids.contains(p.id.as_str())));
+            pending.len() != before
+        })
     }
 
-    /// Announce saves whose command never got to, so other copies hear about
-    /// them. Two commands may both do this, which only costs a spare entry.
+    /// Finish what earlier commands left: announce saves whose command never
+    /// got to, so other copies hear about them, and take back new issues
+    /// whose batch never finished. Two commands may both announce, which
+    /// only costs a spare log entry.
     fn flush_pending(&self, seq: u64) -> Result<()> {
-        let cutoff = Timestamp::now().as_second() - PENDING_PATIENCE.as_secs() as i64;
-        let stale: Vec<_> = self.read_pending().into_iter().filter(|(_, _, at)| *at < cutoff).collect();
-        if stale.is_empty() {
+        let pending = self.read_pending();
+        if pending.is_empty() {
             return Ok(());
         }
-        let mut ids: Vec<&str> = stale.iter().map(|(id, _, _)| id.as_str()).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let lines: String = ids.iter().map(|id| format!("{id}\n")).collect();
-        self.append_log(&lines, seq)?;
-        let _held = self.lock(true)?;
-        let mut pending = self.read_pending();
-        pending.retain(|p| !stale.contains(p));
-        self.write_pending(&pending)
+        // Until a save is this old, the command making it is assumed to
+        // still be at work.
+        let cutoff = Timestamp::now().as_second() - PENDING_PATIENCE.as_secs() as i64;
+        let stale: HashSet<&Pending> = pending.iter().filter(|p| p.new.is_none() && p.at < cutoff).collect();
+        if !stale.is_empty() {
+            let mut ids: Vec<&str> = stale.iter().map(|p| p.id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let lines: String = ids.iter().map(|id| format!("{id}\n")).collect();
+            self.append_log(&lines, seq)?;
+            self.change_pending(|pending| {
+                let before = pending.len();
+                pending.retain(|p| !stale.contains(p));
+                pending.len() != before
+            })?;
+        }
+        self.take_back_unfinished(false)
+    }
+
+    /// Take back the new issues of batches that never finished: ones their
+    /// command gave up on, and ones old enough that it must be gone. An
+    /// ordinary command does a limited number and moves on, and doesn't
+    /// look twice at one that wasn't there until it's old. With
+    /// `everything`, all of them are looked at, waiting for any other
+    /// command that's at the same thing.
+    fn take_back_unfinished(&self, everything: bool) -> Result<()> {
+        let cutoff = Timestamp::now().as_second() - PENDING_PATIENCE.as_secs() as i64;
+        let due =
+            |p: &Pending| p.new.is_some() && (p.pid == GIVEN_UP || p.at < cutoff || (everything && p.pid == LOOKED_AT));
+        if !self.read_pending().iter().any(due) {
+            return Ok(());
+        }
+        let Some(_tidying) = self.tidy_lock(everything)? else {
+            // Another command is on it.
+            return Ok(());
+        };
+        // Mark them as given up on first. If their batch is still running
+        // after all, it then can't go on to announce what's being emptied.
+        let mut taking = Vec::new();
+        self.change_pending(|pending| {
+            for p in pending.iter_mut().filter(|p| due(p)).take(if everything { usize::MAX } else { TIDY_AT_ONCE }) {
+                p.pid = GIVEN_UP;
+                taking.push(p.clone());
+            }
+            !taking.is_empty()
+        })?;
+        let taken_back = in_parallel(&taking, |p| self.take_back(&p.id, p.new.as_deref().unwrap_or_default()));
+        let mut lines = String::new();
+        let mut done = HashSet::new();
+        let mut looked_at = HashSet::new();
+        let mut first_error = None;
+        for (p, taken_back) in taking.iter().zip(taken_back) {
+            let name = p.new.as_deref().unwrap_or_default();
+            match taken_back {
+                Ok(TakenBack::Emptied(etag)) => {
+                    lines.push_str(&format!("{} {etag}\n", p.id));
+                    done.insert(name);
+                }
+                // Someone has saved it since, so it's an issue like any
+                // other now.
+                Ok(TakenBack::Kept(..)) => {
+                    lines.push_str(&format!("{}\n", p.id));
+                    done.insert(name);
+                }
+                // Not there. But a request that got no answer can still
+                // land, so look once more when it's too old for that.
+                Ok(TakenBack::Absent) if p.at >= cutoff => _ = looked_at.insert(name),
+                Ok(TakenBack::Absent) => _ = done.insert(name),
+                Err(e) => _ = first_error.get_or_insert(e),
+            }
+        }
+        if !lines.is_empty() {
+            self.append_log(&lines, self.read_state().seq)?;
+        }
+        self.change_pending(|pending| {
+            pending.retain(|p| !p.is_new(&done));
+            for p in pending.iter_mut().filter(|p| p.is_new(&looked_at)) {
+                p.pid = LOOKED_AT;
+            }
+            true
+        })?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The lock held by the one command that's taking back unfinished
+    /// batches, so that others get on with their work instead of all doing
+    /// the same. `None` if another command holds it, unless told to `wait`.
+    /// Unlike the lock on the copy, it's held during requests.
+    fn tidy_lock(&self, wait: bool) -> Result<Option<Held>> {
+        let path = self.dir.join("tidying");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("couldn't open {}", path.display()))?;
+        if wait {
+            file.lock().with_context(|| format!("couldn't lock {}", path.display()))?;
+            return Ok(Some(Held(file)));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Held(file))),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("couldn't lock {}", path.display())),
+        }
     }
 
     /// Delete the local copy and everything about it.
@@ -1556,6 +1872,68 @@ mod tests {
             s3.keys("p/issues/").into_iter().filter(|key| !s3.get(key).unwrap().body.is_empty()).collect();
         assert_eq!(made, ["p/issues/t-1.md"], "the issue was created twice");
         assert_eq!(new.id(), "t-1");
+    }
+
+    #[test]
+    fn a_batch_another_command_took_back_is_not_made_after_all() {
+        let s3 = FakeS3::start();
+        let (dir, store) = project(&s3);
+        let root = dir.path().join(".ledger");
+        let config =
+            Config { store: Some("s3://test-bucket/p".into()), endpoint: Some(s3.endpoint()), ..Config::default() };
+        let slow = store.remote().unwrap();
+        let other = Remote::connect_with(&root, &config, credentials()).unwrap();
+        // One command is writing a batch of two, and has written the first,
+        // when it stalls for so long that another takes it for dead.
+        let ids = ["t-1".to_string(), "t-2".to_string()];
+        let reserved = slow.reserve(&ids).unwrap().reserved;
+        let names = vec![new_name(), new_name()];
+        slow.add_pending_new(&["t-1", "t-2"], &names).unwrap();
+        let text = |id: &str| issue(&store, id, &[]).to_file_string();
+        assert!(matches!(slow.fill_one("t-1", &text("t-1"), &reserved[0].1, &names[0]), Filled::Landed(_)));
+        slow.change_pending(|pending| {
+            pending.iter_mut().for_each(|p| p.at = 1);
+            true
+        })
+        .unwrap();
+        other.sync(false).unwrap();
+        assert!(s3.get("p/issues/t-1.md").unwrap().body.is_empty(), "the first issue should have been taken back");
+        // The slow one wakes up and writes the second. The batch mustn't
+        // count as made, or half of it would be announced.
+        assert!(matches!(slow.fill_one("t-2", &text("t-2"), &reserved[1].1, &names[1]), Filled::Landed(_)));
+        assert!(!slow.commit_pending(&names).unwrap());
+    }
+
+    #[test]
+    fn a_new_issue_that_lands_after_everyone_looked_is_still_taken_back() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        let remote = store.remote().unwrap();
+        // A command gave up on a batch of one without knowing whether its
+        // request got through. It hasn't, yet.
+        let reserved = remote.reserve(&["t-1".to_string()]).unwrap().reserved;
+        let names = vec![new_name()];
+        remote.add_pending_new(&["t-1"], &names).unwrap();
+        remote
+            .change_pending(|pending| {
+                pending[0].pid = GIVEN_UP;
+                true
+            })
+            .unwrap();
+        // The next command looks, finds nothing, and keeps the note. The one
+        // after that has no reason to ask the store again so soon.
+        remote.take_back_unfinished(false).unwrap();
+        assert_eq!(remote.read_pending()[0].pid, LOOKED_AT);
+        let asked = s3.requests();
+        remote.take_back_unfinished(false).unwrap();
+        assert_eq!(s3.requests(), asked, "looked again at an issue that wasn't there a moment ago");
+        // Then the request lands after all. An import looks at everything
+        // before it starts, and so does any command once the note is old.
+        let text = issue(&store, "t-1", &[]).to_file_string();
+        assert!(matches!(remote.fill_one("t-1", &text, &reserved[0].1, &names[0]), Filled::Landed(_)));
+        remote.take_back_unfinished(true).unwrap();
+        assert!(s3.get("p/issues/t-1.md").unwrap().body.is_empty(), "the issue should have been taken back");
+        assert!(remote.read_pending().is_empty());
     }
 
     #[test]

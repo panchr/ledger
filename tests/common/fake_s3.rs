@@ -76,6 +76,13 @@ pub struct Shared {
     held: Mutex<Vec<Request>>,
     /// Writes answered 409 because another to the same key was in flight.
     pub busy: AtomicUsize,
+    /// Apply this many of the next writes that empty an issue, then hang up
+    /// instead of answering.
+    pub lose_emptying: AtomicUsize,
+    /// Count down with every non-empty issue write. The one that reaches
+    /// zero is applied but never answered, and the service is offline from
+    /// then on, like a network that drops in the middle of a command.
+    pub die_after_writes: AtomicUsize,
 }
 
 pub struct FakeS3 {
@@ -319,6 +326,10 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
             }
         },
         "PUT" => {
+            if shared.offline.load(Ordering::SeqCst) {
+                // It went offline while this request was on its way in.
+                return (0, vec![], vec![], true);
+            }
             if shared.fail_writes.load(Ordering::SeqCst)
                 && key.contains("issues/")
                 && !request.body.is_empty()
@@ -353,7 +364,19 @@ fn respond(request: &Request, shared: &Shared) -> Answer {
                 saves: request.headers.get("x-amz-meta-ledger-saves").cloned(),
             };
             let tag = object.etag.clone();
+            let emptied = request.body.is_empty() && existing.is_some_and(|there| !there.body.is_empty());
             objects.insert(key.to_string(), object);
+            if emptied && take_one(&shared.lose_emptying) {
+                return (200, vec![], vec![], true);
+            }
+            if key.contains("issues/")
+                && !request.body.is_empty()
+                && take_one(&shared.die_after_writes)
+                && shared.die_after_writes.load(Ordering::SeqCst) == 0
+            {
+                shared.offline.store(true, Ordering::SeqCst);
+                return (200, vec![], vec![], true);
+            }
             let nth = shared.writes.fetch_add(1, Ordering::SeqCst) + 1;
             if is_nth(nth, &shared.fail_every) {
                 return (500, vec![], b"<Error><Code>InternalError</Code></Error>".to_vec(), false);
