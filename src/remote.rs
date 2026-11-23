@@ -142,9 +142,9 @@ pub struct Synced {
 /// How a save went.
 #[derive(Debug)]
 pub enum Saved {
-    /// Saved. If the store already has a newer version that includes this
-    /// save, here's its text.
-    Done(Option<String>),
+    /// Saved, and this is the version in the store now. If that's already a
+    /// newer one that includes this save, `newer` is its text.
+    Done { etag: String, newer: Option<String> },
     /// Someone else saved first. Here's what's there now.
     Changed { text: String, etag: String },
     /// The issue is gone, or (for a new one) the ID belongs to a deleted issue.
@@ -227,8 +227,8 @@ pub struct Remote {
     dir: PathBuf,
     /// The `.ledger` folder.
     root: PathBuf,
-    /// The version of each issue as it was loaded, so a save can tell
-    /// whether someone else changed it since.
+    /// The version of each issue as this command last saw it, for its
+    /// history, which a save on top of that version passes on.
     loaded: Mutex<HashMap<String, Known>>,
 }
 
@@ -709,28 +709,27 @@ impl Remote {
 
     // ------------------------------------------------------------ save ----
 
-    /// Load the local copy of an issue, remembering which version it is.
+    /// Load the local copy of an issue, marked with which version it is.
     pub fn load(&self, path: &Path) -> Result<Issue> {
         Ok(self.load_text(path)?.0)
     }
 
-    /// Load the local copy of an issue and its text, remembering which
+    /// Load the local copy of an issue and its text, marked with which
     /// version it is.
     pub fn load_text(&self, path: &Path) -> Result<(Issue, String)> {
         // Under the lock, so the copy and its ETag are read as a pair.
         let _held = self.lock(false)?;
         let (text, modified) = crate::store::read_file(path)?;
-        let issue = Issue::parse(&text, path.to_path_buf(), modified)?;
+        let mut issue = Issue::parse(&text, path.to_path_buf(), modified)?;
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         if let Some(known) = self.read_known(stem) {
+            // The version goes on the issue itself, not in a table by ID: a
+            // command can hold the same issue twice, and each has to be saved
+            // against the version its own text came from.
+            issue.version = Some(known.etag.clone());
             self.loaded.lock().unwrap().insert(issue.id().to_string(), known);
         }
         Ok((issue, text))
-    }
-
-    /// The version of an issue as it was loaded, if it was.
-    pub fn loaded_version(&self, id: &str) -> Option<String> {
-        self.loaded.lock().unwrap().get(id).map(|k| k.etag.clone())
     }
 
     /// Save one issue, if it's still at version `base` (or, with no base,
@@ -779,7 +778,7 @@ impl Remote {
         let known = Known { etag: etag.clone(), saves: saves.clone() };
         self.loaded.lock().unwrap().insert(id.to_string(), known);
         self.after_save(&[Written { id, etag: &etag, text: &text, saves: &saves, seen }])?;
-        Ok(Saved::Done(newer.then_some(text)))
+        Ok(Saved::Done { etag, newer: newer.then_some(text) })
     }
 
     /// The caller gave up on saving `id` (nothing left to change).
@@ -1439,11 +1438,11 @@ mod tests {
         let b = Remote::connect_with(&root, &config, credentials()).unwrap();
         let path = store.issues_dir().join("t-1.md");
         let (mut ours_a, mut ours_b) = (a.load(&path).unwrap(), b.load(&path).unwrap());
-        let first = a.loaded_version("t-1").unwrap();
+        let first = ours_a.version.clone().unwrap();
         // A saves. Then another machine saves on top of that.
         ours_a.add_note("2026-11-21T00:00:00Z", "from A");
         let saved = a.put_issue("t-1", &ours_a.to_file_string(), Some(&first), std::slice::from_ref(&first));
-        assert!(matches!(saved.unwrap(), Saved::Done(None)));
+        assert!(matches!(saved.unwrap(), Saved::Done { newer: None, .. }));
         s3.put("p/issues/t-1.md", ours_a.to_file_string().replace("priority: 2", "priority: 1").as_bytes());
         // B runs into that, and saves on top of it. The copy here was A's
         // version, which B never saw; it must end up as B's.
@@ -1456,8 +1455,39 @@ mod tests {
         let mut fresh = Issue::parse(&text, path.clone(), None).unwrap();
         fresh.add_note("2026-11-21T00:00:01Z", "from B");
         let mine = fresh.to_file_string();
-        assert!(matches!(b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()]).unwrap(), Saved::Done(None)));
+        let saved = b.put_issue("t-1", &mine, Some(&etag), &[first, etag.clone()]).unwrap();
+        assert!(matches!(saved, Saved::Done { newer: None, .. }));
         assert_eq!(fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn an_issue_held_twice_is_saved_against_its_own_version() {
+        let s3 = FakeS3::start();
+        let (_dir, store) = project(&s3);
+        let mut mine = issue(&store, "t-1", &[]);
+        store.create(&mut mine).unwrap();
+        // `ledger close t-1 t-1`: the same issue, loaded twice.
+        let mut first = store.load_one("t-1").unwrap();
+        let mut second = store.load_one("t-1").unwrap();
+        // Meanwhile, someone else adds a note.
+        let mut theirs = Issue::parse(
+            &String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap(),
+            first.path.clone(),
+            None,
+        )
+        .unwrap();
+        theirs.add_note("2026-11-21T00:00:00Z", "from someone else");
+        s3.put("p/issues/t-1.md", theirs.to_file_string().as_bytes());
+        let close = |i: &mut Issue| {
+            Ok(i.status() != Status::Closed && {
+                i.meta.status = Status::Closed;
+                true
+            })
+        };
+        store.update(&mut first, close).unwrap();
+        store.update(&mut second, close).unwrap();
+        let text = String::from_utf8(s3.get("p/issues/t-1.md").unwrap().body).unwrap();
+        assert!(text.contains("from someone else"), "their note was lost:\n{text}");
     }
 
     #[test]

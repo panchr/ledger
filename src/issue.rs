@@ -169,6 +169,10 @@ pub struct Issue {
     pub summary: bool,
     pub path: PathBuf,
     pub modified: Option<SystemTime>,
+    /// When the issues live in a remote store: which version of the issue
+    /// this is. A save only lands if the store still holds this version, so
+    /// the version always travels with the text it belongs to.
+    pub version: Option<String>,
 }
 
 impl Issue {
@@ -182,7 +186,7 @@ impl Issue {
 
     /// A fully loaded issue.
     pub fn new(meta: Meta, body: String, path: PathBuf, modified: Option<SystemTime>) -> Issue {
-        Issue { title: title_of(&body).to_string(), meta, body, summary: false, path, modified }
+        Issue { title: title_of(&body).to_string(), meta, body, summary: false, path, modified, version: None }
     }
 
     /// The first `# Heading` in the body, or "Untitled".

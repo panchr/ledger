@@ -250,24 +250,27 @@ impl Store {
             return Ok(true);
         };
         let id = issue.id().to_string();
-        let mut base = remote.loaded_version(&id);
-        let mut seen: Vec<String> = base.iter().cloned().collect();
+        // The version this copy of the issue was loaded at. It comes from the
+        // issue, so a copy that's out of date can never be saved as if it
+        // were the latest.
+        let mut seen: Vec<String> = issue.version.iter().cloned().collect();
         for _ in 0..MAX_SAVE_ATTEMPTS {
             let text = issue.to_file_string();
-            match remote.put_issue(&id, &text, base.as_deref(), &seen)? {
-                Saved::Done(newer) => {
+            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen)? {
+                Saved::Done { etag, newer } => {
                     // The store already has a later version that includes
                     // this change; show that one.
                     if let Some(fresh) = newer.and_then(|text| Issue::parse(&text, issue.path.clone(), None).ok()) {
                         *issue = fresh;
                     }
+                    issue.version = Some(etag);
                     return Ok(true);
                 }
                 Saved::Changed { text, etag } => {
                     let mut fresh = Issue::parse(&text, issue.path.clone(), None)
                         .with_context(|| format!("someone else saved {id}, and ledger can't read their version"))?;
                     seen.push(etag.clone());
-                    base = Some(etag);
+                    fresh.version = Some(etag);
                     let changed = change(&mut fresh)?;
                     *issue = fresh;
                     if !changed {
@@ -295,7 +298,10 @@ impl Store {
         for _ in 0..MAX_SAVE_ATTEMPTS {
             tried.insert(issue.id().to_string());
             match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[])? {
-                Saved::Done(_) => return Ok(()),
+                Saved::Done { etag, .. } => {
+                    issue.version = Some(etag);
+                    return Ok(());
+                }
                 Saved::Changed { .. } | Saved::Gone => {
                     remote.abandon(issue.id())?;
                     let id = self.new_id_avoiding(&tried);

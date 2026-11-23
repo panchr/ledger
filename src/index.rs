@@ -541,6 +541,7 @@ fn decode(record: &[u8], path: PathBuf, mtime_ns: u64) -> Option<Issue> {
         summary: true,
         path,
         modified: Some(UNIX_EPOCH + Duration::from_nanos(mtime_ns)),
+        version: None,
     })
 }
 
