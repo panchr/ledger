@@ -24,7 +24,22 @@ fn main() -> ExitCode {
     trace::start();
     let cli = Cli::parse();
     let result = run(cli.command);
-    trace::mark(|| "done".into());
+    trace::mark(|| {
+        let s3 = ledger::s3::totals();
+        if s3.lists + s3.others == 0 {
+            return "done".into();
+        }
+        let s = |n: u64| if n == 1 { "" } else { "s" };
+        let requests = s3.lists + s3.others;
+        format!(
+            "done, after {requests} request{} to S3 ({} listing{}), sending {} bytes and receiving {}",
+            s(requests),
+            s3.lists,
+            s(s3.lists),
+            s3.bytes_up,
+            s3.bytes_down
+        )
+    });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -199,12 +214,13 @@ fn init(args: InitArgs) -> Result<()> {
 }
 
 fn sync() -> Result<()> {
-    let store = Store::discover()?;
-    let Some(remote) = store.remote() else {
+    // Straight to the full listing, without reading the log first: the
+    // listing finds everything the log would.
+    let (store, synced) = Store::discover_listing_everything()?;
+    let (Some(remote), Some(synced)) = (store.remote(), synced) else {
         println!("This project keeps its issues in {}, so there's nothing to sync.", store.issues_dir().display());
         return Ok(());
     };
-    let synced = remote.sync(true)?;
     let count = store.load_all()?.list.len();
     let what = if count == 1 { "the 1 issue".to_string() } else { format!("all {count} issues") };
     println!("Checked {what} in {}", remote.url());
@@ -384,25 +400,27 @@ fn set_status_many(queries: &[String], status: Status) -> Result<()> {
     let store = Store::discover()?;
     // Resolve everything first so a typo doesn't leave a half-applied change.
     let mut issues: Vec<Issue> = queries.iter().map(|q| store.load_one(q)).collect::<Result<_>>()?;
-    for issue in &mut issues {
-        let changed = store.update(issue, |i| {
-            Ok(i.status() != status && {
-                i.meta.status = status;
-                true
-            })
-        })?;
-        if !changed {
-            println!("{}  is already {}  {}", id_text(issue.id()), status_text(status), dim(issue.title()));
-            continue;
+    store.together(|| {
+        for issue in &mut issues {
+            let changed = store.update(issue, |i| {
+                Ok(i.status() != status && {
+                    i.meta.status = status;
+                    true
+                })
+            })?;
+            if !changed {
+                println!("{}  is already {}  {}", id_text(issue.id()), status_text(status), dim(issue.title()));
+                continue;
+            }
+            let verb = match status {
+                Status::InProgress => "Started",
+                Status::Closed => "Closed",
+                Status::Open => "Reopened",
+            };
+            println!("{verb} {}  {}", id_text(issue.id()), issue.title());
         }
-        let verb = match status {
-            Status::InProgress => "Started",
-            Status::Closed => "Closed",
-            Status::Open => "Reopened",
-        };
-        println!("{verb} {}  {}", id_text(issue.id()), issue.title());
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn dep_add(query: &str, dep_query: &str) -> Result<()> {
@@ -515,25 +533,28 @@ fn link(queries: &[String]) -> Result<()> {
     // Each link is stored once, on whichever issue of the pair was named
     // first, so linking two issues only ever changes one file.
     let mut added = 0;
-    for i in 0..issues.len() {
-        let wanted: Vec<String> = (i + 1..issues.len())
-            .filter(|&j| !issues[i].meta.links.contains(&ids[j]) && !issues[j].meta.links.contains(&ids[i]))
-            .map(|j| ids[j].clone())
-            .collect();
-        if wanted.is_empty() {
-            continue;
-        }
-        store.update(&mut issues[i], |issue| {
-            let before = issue.meta.links.len();
-            for id in &wanted {
-                if !issue.meta.links.contains(id) {
-                    issue.meta.links.push(id.clone());
-                }
+    store.together(|| {
+        for i in 0..issues.len() {
+            let wanted: Vec<String> = (i + 1..issues.len())
+                .filter(|&j| !issues[i].meta.links.contains(&ids[j]) && !issues[j].meta.links.contains(&ids[i]))
+                .map(|j| ids[j].clone())
+                .collect();
+            if wanted.is_empty() {
+                continue;
             }
-            Ok(issue.meta.links.len() != before)
-        })?;
-        added += wanted.len();
-    }
+            store.update(&mut issues[i], |issue| {
+                let before = issue.meta.links.len();
+                for id in &wanted {
+                    if !issue.meta.links.contains(id) {
+                        issue.meta.links.push(id.clone());
+                    }
+                }
+                Ok(issue.meta.links.len() != before)
+            })?;
+            added += wanted.len();
+        }
+        Ok(())
+    })?;
     if added == 0 {
         println!("Those issues are already linked.");
     } else {
@@ -559,8 +580,10 @@ fn unlink(a: &str, b: &str) -> Result<()> {
         issue.meta.links.retain(|l| l != other);
         Ok(issue.meta.links.len() != before)
     };
-    store.update(&mut first, |i| unlink_from(i, &ib))?;
-    store.update(&mut second, |i| unlink_from(i, &ia))?;
+    store.together(|| {
+        store.update(&mut first, |i| unlink_from(i, &ib))?;
+        store.update(&mut second, |i| unlink_from(i, &ia))
+    })?;
     println!("Unlinked {} and {}", id_text(&ia), id_text(&ib));
     Ok(())
 }

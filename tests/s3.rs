@@ -315,6 +315,49 @@ fn an_idle_command_costs_one_request() {
 }
 
 #[test]
+fn a_command_that_saves_several_issues_adds_one_log_entry() {
+    let s3 = FakeS3::start();
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    let ids: Vec<String> = (0..3).map(|n| a.create(&format!("Issue {n}"))).collect();
+    b.run(&["list"]);
+    let log = format!("{PREFIX}log/");
+    let entries = s3.keys(&log).len();
+    let before = s3.requests();
+    a.run(&["close", &ids[0], &ids[1], &ids[2]]);
+    // One to list the log, one to save each issue, and one log entry.
+    assert_eq!(s3.requests() - before, 1 + 3 + 1);
+    assert_eq!(s3.keys(&log).len(), entries + 1);
+    // A's copy already holds what its entry names, so A doesn't read it.
+    let before = s3.requests();
+    a.run(&["ready"]);
+    assert_eq!(s3.requests() - before, 1, "A read back its own log entry");
+    // B reads the one entry, then fetches the three issues.
+    let before = s3.requests();
+    let closed = b.run(&["closed"]);
+    assert_eq!(s3.requests() - before, 1 + 1 + 3);
+    for id in &ids {
+        assert!(closed.contains(id.as_str()), "{id} isn't closed on B:\n{closed}");
+    }
+}
+
+#[test]
+fn a_full_listing_costs_one_request_per_thousand_issues() {
+    let s3 = FakeS3::start();
+    for n in 0..2500 {
+        let text = format!("---\nid: big-{n:04}\nstatus: open\n---\n# Issue {n}\n");
+        s3.put(&format!("{PREFIX}issues/big-{n:04}.md"), text.as_bytes());
+    }
+    let m = Machine::new(&s3);
+    m.create("One more, so the log isn't empty");
+    m.run(&["sync"]);
+    let before = s3.requests();
+    m.run(&["sync"]);
+    // One to find the end of the log, and one for each thousand of the 2,501
+    // issues. Nothing changed, so nothing is fetched.
+    assert_eq!(s3.requests() - before, 1 + 3);
+}
+
+#[test]
 fn edits_merge_with_changes_made_meanwhile() {
     let s3 = FakeS3::start();
     let (a, b) = (Machine::new(&s3), Machine::new(&s3));
@@ -487,13 +530,15 @@ fn a_lost_answer_on_an_edit_still_counts_as_saved() {
 #[test]
 fn a_full_listing_never_skips_a_hole_that_is_still_filling() {
     let s3 = FakeS3::start();
-    let (reader, writer) = (Machine::new(&s3), Machine::new(&s3));
+    let (reader, writer, third) = (Machine::new(&s3), Machine::new(&s3), Machine::new(&s3));
     let id = writer.create("Watched");
     reader.run(&["list"]);
     writer.run(&["list"]);
+    third.run(&["list"]);
     // Move the latest entry up one, leaving a fresh hole where it was, as if
-    // a client had just taken that number and not written it yet.
-    let other = writer.create("Something else");
+    // a client had just taken that number and not written it yet. (A third
+    // machine writes it: the writer would count its own entry as read.)
+    let other = third.create("Something else");
     let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
     let body = s3.get(&two).unwrap().body;
     s3.shared.objects.lock().unwrap().remove(&two);
@@ -717,12 +762,20 @@ fn log_entries_out_of_order_still_bring_a_copy_up_to_date() {
     // A saves, then B saves on top of that. But B's log entry lands first,
     // as it does when A is held up between saving and adding its own (a
     // retry, a busy disk).
-    a.run(&["note", &id, "from a"]);
+    s3.pause_writes(1, "log/");
+    let note = {
+        let mut cmd = a.cmd();
+        cmd.args(["note", &id, "from a"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    s3.wait_for_paused(1);
     b.run(&["note", &id, "from b"]);
-    let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
-    let (first, second) = (s3.get(&two).unwrap().body, s3.get(&three).unwrap().body);
-    s3.put(&two, &second);
-    s3.put(&three, &first);
+    s3.resume();
+    assert!(note.join().unwrap().status.success());
+    let entry = |n: u64| String::from_utf8(s3.get(&format!("{PREFIX}log/{n:020}")).unwrap().body).unwrap();
+    let latest = s3.get(&format!("{PREFIX}issues/{id}.md")).unwrap().etag;
+    assert_eq!(entry(2), format!("{id} {latest}\n"), "B's entry should have landed first");
+    assert!(entry(3).starts_with(&id), "A's entry should come after B's");
     // A's next command reads both entries. The last one names the version
     // A's copy already is (its own save), but that isn't the latest.
     let shown = a.run(&["show", &id, "--raw"]);
