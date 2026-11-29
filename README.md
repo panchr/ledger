@@ -323,14 +323,8 @@ the same files, so numbers are comparable across commits.
 
 ## Contributing
 
-```sh
-cargo test                                  # unit and end-to-end tests
-cargo clippy --all-targets -- -D warnings   # lints
-cargo fmt                                   # formatting
-```
-
-See [CLAUDE.md](CLAUDE.md) for how the code is organized and the principles
-behind it.
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to
+get set up, what we care about, and how to send a pull request.
 
 ## License
 
