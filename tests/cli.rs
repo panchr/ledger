@@ -323,3 +323,99 @@ fn import_dry_run_writes_nothing() {
     assert!(p.run(&["import", "plan.yaml", "--dry-run"]).contains("Would create 1 issue"));
     assert!(p.run(&["list", "--all"]).trim().is_empty());
 }
+
+/// Write an issue the way tk does, into `.tickets/`.
+fn tk_issue(p: &Project, id: &str, status: &str, title: &str) -> String {
+    let text = format!(
+        "---\nid: {id}\nstatus: {status}\ndeps: []\nlinks: []\ncreated: 2026-11-01T10:00:00Z\ntype: task\npriority: 2\n---\n# {title}\n\n"
+    );
+    let dir = p.dir.path().join(".tickets");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.md")), &text).unwrap();
+    text
+}
+
+#[test]
+fn tk_projects_work_as_they_are() {
+    let p = Project::new();
+    tk_issue(&p, "tk-a1b2", "open", "From tk");
+    tk_issue(&p, "tk-c3d4", "done", "Finished in tk");
+    let all = p.run(&["list", "--all"]);
+    assert!(all.contains("tk-a1b2") && all.contains("tk-c3d4"));
+    assert!(p.run(&["closed"]).contains("tk-c3d4"));
+
+    // Changes go into .tickets, and nothing else is written.
+    p.run(&["start", "a1b2"]);
+    let id = p.create("Made by ledger", &[]);
+    let tickets = p.dir.path().join(".tickets");
+    assert!(std::fs::read_to_string(tickets.join("tk-a1b2.md")).unwrap().contains("status: in_progress"));
+    assert!(tickets.join(format!("{id}.md")).exists());
+    assert!(p.run(&["init"]).contains("tk's folder"));
+    assert!(!p.dir.path().join(".ledger").exists());
+    assert!(!tickets.join(".cache").exists());
+}
+
+#[test]
+fn migrate_moves_tk_issues_into_ledger() {
+    let p = Project::new();
+    let open = tk_issue(&p, "tk-a1b2", "open", "Still open");
+    tk_issue(&p, "tk-c3d4", "done", "Finished in tk");
+
+    let dry = p.run(&["migrate", "--dry-run"]);
+    assert!(dry.contains("Would move 2 issues from .tickets to .ledger/issues"), "{dry}");
+    assert!(dry.contains("Would rewrite 1"), "{dry}");
+    assert!(!p.dir.path().join(".ledger").exists());
+
+    let out = p.run(&["migrate"]);
+    assert!(out.contains("Moved 2 issues from .tickets to .ledger/issues"), "{out}");
+    assert!(out.contains("git add -A .tickets .ledger"), "{out}");
+    assert!(!p.dir.path().join(".tickets").exists());
+    // Files already in ledger's format move byte for byte; the rest are rewritten.
+    assert_eq!(p.file("tk-a1b2"), open);
+    assert!(p.file("tk-c3d4").contains("status: closed"));
+    assert!(p.run(&["closed"]).contains("tk-c3d4"));
+    assert!(p.run(&["migrate"]).contains("Nothing to migrate"));
+}
+
+#[test]
+fn migrate_checks_everything_before_moving() {
+    let p = Project::new();
+    let theirs = p.create("Already in ledger", &[]);
+    tk_issue(&p, &theirs, "open", "Same ID, different issue");
+    tk_issue(&p, "tk-a1b2", "open", "Fine");
+    std::fs::write(p.dir.path().join(".tickets/broken.md"), "not frontmatter").unwrap();
+
+    // .ledger wins while both are here.
+    assert!(!p.run(&["list"]).contains("tk-a1b2"));
+    p.cmd()
+        .arg("migrate")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("found 2 problems in .tickets; nothing was moved"))
+        .stderr(predicate::str::contains("broken.md has no frontmatter"))
+        .stderr(predicate::str::contains(format!("{theirs} is in both")));
+    assert!(p.dir.path().join(".tickets/tk-a1b2.md").exists());
+    assert!(!p.dir.path().join(".ledger/issues/tk-a1b2.md").exists());
+}
+
+#[test]
+fn migrate_finishes_a_migrate_that_stopped_partway() {
+    let p = Project::new();
+    let moved = tk_issue(&p, "tk-a1b2", "open", "Moved last time");
+    tk_issue(&p, "tk-c3d4", "open", "Not moved yet");
+    std::fs::write(p.dir.path().join(".tickets/README"), "tk's notes").unwrap();
+    std::fs::create_dir_all(p.dir.path().join(".ledger/issues")).unwrap();
+    std::fs::write(p.dir.path().join(".ledger/issues/tk-a1b2.md"), &moved).unwrap();
+
+    p.cmd()
+        .arg("migrate")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Moved 2 issues"))
+        .stdout(predicate::str::contains("1 had already been moved"))
+        .stderr(predicate::str::contains("still holds files that aren't issues, so it's still there: README"));
+    let tickets = p.dir.path().join(".tickets");
+    assert!(tickets.join("README").exists() && !tickets.join("tk-a1b2.md").exists());
+    assert!(p.run(&["list"]).contains("tk-c3d4"));
+    assert!(p.run(&["migrate"]).contains("Nothing to migrate"));
+}

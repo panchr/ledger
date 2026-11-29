@@ -22,6 +22,7 @@ These come from the project owner and apply to every change.
 | `src/store.rs` | Finding `.ledger/`, resolving partial IDs, parallel loading, atomic saves, retrying saves that conflict. |
 | `src/config.rs` | `.ledger/config.yaml`: where the issues live (`s3://bucket/prefix`, endpoint, region). |
 | `src/remote.rs` | Keeping issues in S3: the local copy, the change log, compare-and-set saves. Read its module docs first. |
+| `src/versions.rs` | Which version of each issue the local copy of an S3 store holds: a sorted table, plus recent changes. |
 | `src/s3.rs` | A small, blocking S3 client with hand-written SigV4 signing. |
 | `src/render.rs` | Colors, row and detail views, relative times, JSON shapes. |
 | `src/graph.rs` | Dependency trees and cycle detection. |

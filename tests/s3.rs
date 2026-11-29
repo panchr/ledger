@@ -315,6 +315,49 @@ fn an_idle_command_costs_one_request() {
 }
 
 #[test]
+fn a_command_that_saves_several_issues_adds_one_log_entry() {
+    let s3 = FakeS3::start();
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    let ids: Vec<String> = (0..3).map(|n| a.create(&format!("Issue {n}"))).collect();
+    b.run(&["list"]);
+    let log = format!("{PREFIX}log/");
+    let entries = s3.keys(&log).len();
+    let before = s3.requests();
+    a.run(&["close", &ids[0], &ids[1], &ids[2]]);
+    // One to list the log, one to save each issue, and one log entry.
+    assert_eq!(s3.requests() - before, 1 + 3 + 1);
+    assert_eq!(s3.keys(&log).len(), entries + 1);
+    // A's copy already holds what its entry names, so A doesn't read it.
+    let before = s3.requests();
+    a.run(&["ready"]);
+    assert_eq!(s3.requests() - before, 1, "A read back its own log entry");
+    // B reads the one entry, then fetches the three issues.
+    let before = s3.requests();
+    let closed = b.run(&["closed"]);
+    assert_eq!(s3.requests() - before, 1 + 1 + 3);
+    for id in &ids {
+        assert!(closed.contains(id.as_str()), "{id} isn't closed on B:\n{closed}");
+    }
+}
+
+#[test]
+fn a_full_listing_costs_one_request_per_thousand_issues() {
+    let s3 = FakeS3::start();
+    for n in 0..2500 {
+        let text = format!("---\nid: big-{n:04}\nstatus: open\n---\n# Issue {n}\n");
+        s3.put(&format!("{PREFIX}issues/big-{n:04}.md"), text.as_bytes());
+    }
+    let m = Machine::new(&s3);
+    m.create("One more, so the log isn't empty");
+    m.run(&["sync"]);
+    let before = s3.requests();
+    m.run(&["sync"]);
+    // One to find the end of the log, and one for each thousand of the 2,501
+    // issues. Nothing changed, so nothing is fetched.
+    assert_eq!(s3.requests() - before, 1 + 3);
+}
+
+#[test]
 fn edits_merge_with_changes_made_meanwhile() {
     let s3 = FakeS3::start();
     let (a, b) = (Machine::new(&s3), Machine::new(&s3));
@@ -487,13 +530,15 @@ fn a_lost_answer_on_an_edit_still_counts_as_saved() {
 #[test]
 fn a_full_listing_never_skips_a_hole_that_is_still_filling() {
     let s3 = FakeS3::start();
-    let (reader, writer) = (Machine::new(&s3), Machine::new(&s3));
+    let (reader, writer, third) = (Machine::new(&s3), Machine::new(&s3), Machine::new(&s3));
     let id = writer.create("Watched");
     reader.run(&["list"]);
     writer.run(&["list"]);
+    third.run(&["list"]);
     // Move the latest entry up one, leaving a fresh hole where it was, as if
-    // a client had just taken that number and not written it yet.
-    let other = writer.create("Something else");
+    // a client had just taken that number and not written it yet. (A third
+    // machine writes it: the writer would count its own entry as read.)
+    let other = third.create("Something else");
     let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
     let body = s3.get(&two).unwrap().body;
     s3.shared.objects.lock().unwrap().remove(&two);
@@ -717,16 +762,207 @@ fn log_entries_out_of_order_still_bring_a_copy_up_to_date() {
     // A saves, then B saves on top of that. But B's log entry lands first,
     // as it does when A is held up between saving and adding its own (a
     // retry, a busy disk).
-    a.run(&["note", &id, "from a"]);
+    s3.pause_writes(1, "log/");
+    let note = {
+        let mut cmd = a.cmd();
+        cmd.args(["note", &id, "from a"]);
+        std::thread::spawn(move || cmd.output().unwrap())
+    };
+    s3.wait_for_paused(1);
     b.run(&["note", &id, "from b"]);
-    let (two, three) = (format!("{PREFIX}log/{:020}", 2), format!("{PREFIX}log/{:020}", 3));
-    let (first, second) = (s3.get(&two).unwrap().body, s3.get(&three).unwrap().body);
-    s3.put(&two, &second);
-    s3.put(&three, &first);
+    s3.resume();
+    assert!(note.join().unwrap().status.success());
+    let entry = |n: u64| String::from_utf8(s3.get(&format!("{PREFIX}log/{n:020}")).unwrap().body).unwrap();
+    let latest = s3.get(&format!("{PREFIX}issues/{id}.md")).unwrap().etag;
+    assert_eq!(entry(2), format!("{id} {latest}\n"), "B's entry should have landed first");
+    assert!(entry(3).starts_with(&id), "A's entry should come after B's");
     // A's next command reads both entries. The last one names the version
     // A's copy already is (its own save), but that isn't the latest.
     let shown = a.run(&["show", &id, "--raw"]);
     assert!(shown.contains("from b"), "A's copy was left a version behind:\n{shown}");
+}
+
+#[test]
+fn a_save_adds_to_the_table_of_versions_without_writing_it_again() {
+    let s3 = FakeS3::start();
+    // Enough issues that a first sync writes the table down whole.
+    for n in 0..300 {
+        let text = format!("---\nid: big-{n:03}\nstatus: open\n---\n# Issue {n}\n");
+        s3.put(&format!("{PREFIX}issues/big-{n:03}.md"), text.as_bytes());
+    }
+    let (a, b) = (Machine::new(&s3), Machine::new(&s3));
+    a.run(&["sync"]);
+    b.run(&["sync"]);
+    let table = |m: &Machine| std::fs::read(m.dir.path().join(".ledger/.cache/remote/etags")).unwrap();
+    let (before_a, before_b) = (table(&a), table(&b));
+    let refused = s3.shared.conflicts.load(Ordering::SeqCst);
+    // Saves, and the fetches they cause on another machine, leave it alone
+    // and are still remembered.
+    let ids = ["big-007", "big-150", "big-299"];
+    a.run(&["note", ids[0], "one"]);
+    a.run(&["close", ids[1]]);
+    assert!(b.run(&["show", ids[0]]).contains("one"));
+    a.run(&["note", ids[0], "two"]);
+    b.run(&["note", ids[0], "three"]);
+    b.run(&["start", ids[2]]);
+    assert_eq!(table(&a), before_a, "a save wrote the whole table again");
+    assert_eq!(table(&b), before_b, "a fetch wrote the whole table again");
+    for m in [&a, &b] {
+        m.run(&["list"]);
+        for id in ids {
+            assert_eq!(m.copy(id), stored(&s3, id));
+        }
+    }
+    let text = stored(&s3, ids[0]);
+    assert!(text.contains("one") && text.contains("two") && text.contains("three"), "{text}");
+    // And every save went through first time: each machine knew which
+    // version it held.
+    assert_eq!(s3.shared.conflicts.load(Ordering::SeqCst), refused);
+}
+
+/// The titles of every issue in the store, sorted.
+fn titles(s3: &FakeS3) -> Vec<String> {
+    let mut titles: Vec<String> = s3
+        .keys(&format!("{PREFIX}issues/"))
+        .iter()
+        .filter_map(|key| {
+            String::from_utf8(s3.get(key).unwrap().body)
+                .unwrap()
+                .lines()
+                .find(|l| l.starts_with("# "))
+                .map(String::from)
+        })
+        .collect();
+    titles.sort();
+    titles
+}
+
+const PLAN: &str =
+    "- key: epic\n  title: Epic\n  children:\n    - key: a\n      title: A\n    - title: B\n      depends-on: [a]\n";
+
+#[test]
+fn an_import_cut_off_by_the_network_is_taken_back_before_the_next() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.run(&["list"]);
+    std::fs::write(m.dir.path().join("plan.yaml"), PLAN).unwrap();
+    // One issue is written and answered, a second is written but its answer
+    // never arrives, and then the network is gone, so nothing can be undone.
+    s3.shared.die_after_writes.store(2, Ordering::SeqCst);
+    m.cmd().args(["import", "plan.yaml"]).assert().failure().stderr(predicate::str::contains("couldn't create"));
+    assert_eq!(titles(&s3).len(), 2, "two of the three should have been written");
+    s3.shared.offline.store(false, Ordering::SeqCst);
+    // Back online, the two that were written are emptied again before
+    // anything else happens, so running the import again makes each once.
+    m.run(&["import", "plan.yaml"]);
+    assert_eq!(titles(&s3), ["# A", "# B", "# Epic"]);
+    assert_eq!(m.run(&["list"]).lines().count(), 3, "the failed import left issues behind");
+    let other = Machine::new(&s3);
+    assert_eq!(other.run(&["list"]).lines().count(), 3);
+}
+
+#[test]
+fn a_failed_import_shows_nothing_once_the_store_is_back() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.run(&["list"]);
+    std::fs::write(m.dir.path().join("plan.yaml"), PLAN).unwrap();
+    s3.shared.die_after_writes.store(2, Ordering::SeqCst);
+    m.cmd().args(["import", "plan.yaml"]).assert().failure();
+    // Offline, nothing of it shows, and reading still works.
+    assert_eq!(m.run(&["list"]).lines().count(), 0);
+    s3.shared.offline.store(false, Ordering::SeqCst);
+    // Any command, not only another import, takes back what was written.
+    assert_eq!(m.run(&["list"]).lines().count(), 0);
+    assert_eq!(titles(&s3), [] as [&str; 0]);
+    let other = Machine::new(&s3);
+    assert_eq!(other.run(&["list"]).lines().count(), 0);
+}
+
+#[test]
+fn an_undo_whose_answer_is_lost_is_not_reported_as_a_save() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.run(&["list"]);
+    std::fs::write(m.dir.path().join("plan.yaml"), PLAN).unwrap();
+    // Two of the three issues are written, then the service fails. The first
+    // of the two is emptied again, but the answer to that is lost.
+    s3.shared.writes_left.store(2, Ordering::SeqCst);
+    s3.shared.fail_writes.store(true, Ordering::SeqCst);
+    s3.shared.lose_emptying.store(1, Ordering::SeqCst);
+    m.cmd()
+        .args(["import", "plan.yaml"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("none of them were saved"));
+    s3.shared.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(titles(&s3), [] as [&str; 0]);
+    assert_eq!(m.run(&["list"]).lines().count(), 0, "the copy shows an issue that was taken back");
+}
+
+/// Start `ledger args` on `machine` and return at once, so it can be killed.
+fn spawn(machine: &Machine, list: &[&str]) -> std::process::Child {
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("ledger"));
+    cmd.current_dir(machine.dir.path())
+        .env("NO_COLOR", "1")
+        .env("HOME", machine.dir.path())
+        .env("AWS_ACCESS_KEY_ID", "test-key")
+        .env("AWS_SECRET_ACCESS_KEY", "test-secret")
+        .env("NO_PROXY", "127.0.0.1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .args(list);
+    for name in ["LEDGER_DIR", "AWS_PROFILE", "AWS_SESSION_TOKEN", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY"] {
+        cmd.env_remove(name);
+    }
+    for name in ["https_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env_remove(name);
+    }
+    cmd.spawn().unwrap()
+}
+
+#[test]
+fn an_import_killed_halfway_is_taken_back() {
+    let s3 = FakeS3::start();
+    let m = Machine::new(&s3);
+    m.run(&["list"]);
+    std::fs::write(m.dir.path().join("plan.yaml"), PLAN).unwrap();
+    // Two of the three issues are written, and the third keeps failing. The
+    // import is killed while it's still retrying that one.
+    s3.shared.writes_left.store(2, Ordering::SeqCst);
+    s3.shared.fail_writes.store(true, Ordering::SeqCst);
+    let mut import = spawn(&m, &["import", "plan.yaml"]);
+    for _ in 0..2000 {
+        if titles(&s3).len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    import.kill().unwrap();
+    import.wait().unwrap();
+    s3.shared.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(titles(&s3).len(), 2, "the import should have died with two issues written");
+    // Later commands leave it alone for a while, in case it's still running.
+    assert_eq!(m.run(&["list"]).lines().count(), 0);
+    assert_eq!(titles(&s3).len(), 2);
+    // Once it clearly isn't (here, by making its notes look old), the next
+    // command takes back what it wrote instead of announcing half an import.
+    let pending = m.dir.path().join(".ledger/.cache/remote/pending");
+    let old: String = std::fs::read_to_string(&pending)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut fields: Vec<&str> = line.split(' ').collect();
+            fields[2] = "1";
+            fields.join(" ") + "\n"
+        })
+        .collect();
+    std::fs::write(&pending, old).unwrap();
+    assert_eq!(m.run(&["list"]).lines().count(), 0, "half an import was announced");
+    assert_eq!(titles(&s3), [] as [&str; 0]);
+    assert!(!pending.exists());
+    let other = Machine::new(&s3);
+    assert_eq!(other.run(&["list"]).lines().count(), 0);
 }
 
 /// A soak test: three machines, eighteen commands at a time, and a service

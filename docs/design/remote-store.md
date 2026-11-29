@@ -54,11 +54,19 @@ retried, and if the first try actually landed, the retry gets a 412 that looks
 just like someone else's save. Making the change again would make it twice: a
 note added twice, or an edit reported as a conflict with itself.
 
-So each save gets a random name, and each version of an issue carries the
-names of the last 16 saves it includes, in its metadata
+So each change gets a random name, and each version of an issue carries the
+names of the last 16 changes it includes, in its metadata
 (`x-amz-meta-ledger-saves`). Every save passes the list on. After a 412, a
 save looks for its own name in the current version, and if it's there, the
 save is done, however many others have landed on top of it since.
+
+The name belongs to the change, not to one request. A request can still be on
+its way after ledger has given up on it: the connection dropped, and S3 answers
+the retries with 409 because that first write is still in progress. When it
+lands, the next try has to recognise it, so every try at one change carries
+the same name. For the same reason, a new issue whose key is busy but still
+empty is waited for rather than given another ID, which would leave two
+issues once the first request landed.
 
 ### Relationships are stored on one side
 
@@ -78,6 +86,16 @@ by listing the log after the last entry it read: one request, empty when
 nothing changed. Each new entry names issues to fetch, and each is fetched with
 `If-None-Match` on the copy's ETag, so a version already on disk costs no
 download.
+
+A command that changes several issues (`ledger close a b c`, say) adds one
+entry for all of them at the end, so it writes the log once and every other
+copy reads it once. Each save is still noted in `pending` as it starts, so if
+the command dies first, a later one announces them.
+
+A copy doesn't read back its own entries. If a command's entry is the very
+next one its copy would read, and the copy holds every version it names, the
+cursor moves past it at once. When another entry could have come first, it
+doesn't: that entry may name a later version of the same issue.
 
 An entry is added after its save lands, so the log isn't in the order of the
 saves: a client that's held up in between can add its entry after the entry
@@ -101,11 +119,15 @@ number, which costs one retry.
 
 ### The log is a hint, not the truth
 
-Every ten minutes, or on `ledger sync`, or when the log can't be trusted,
-ledger lists every issue object and fetches whatever differs from its copy.
-That catches anything the log missed: a file edited with another tool, or a
-save whose log entry was never written because the machine died in between.
-Listing runs in parallel over ranges of keys, a thousand keys a request.
+Once an hour, or on `ledger sync`, or when the log can't be trusted, ledger
+lists every issue object and fetches whatever differs from its copy. That
+catches anything the log missed: a file edited with another tool, or a save
+whose log entry was never written because the machine died in between.
+Listing runs in parallel over ranges of keys. Each range ends at a thousandth
+known key, so it fits in one request, and a full listing costs one request per
+thousand issues. It's hourly rather than more often because it's the most
+expensive thing ledger does: about 100 requests and 20 MB of download for
+100,000 issues, and the log already brings everything ledger itself saves.
 
 A save that landed but whose log entry hasn't been written yet is recorded in
 a local `pending` file first. If the command dies, the next command on that
@@ -121,6 +143,17 @@ any that were taken, and only then fills them in, so references between the
 new issues are always right. If any can't be written, the ones that were are
 emptied again, so running the import again never creates them twice.
 
+That has to hold when the import can't undo itself: the network drops halfway,
+or the command is killed. So before anything is sent, each new issue is noted
+in the `pending` file with the name it will be written under. A command that
+finds such notes left behind, by an import that gave up or one that's clearly
+no longer running, empties whichever of those issues were written, before it
+does anything else. A request that got no answer may still land a little
+later, so its note is kept until it's too old for that: the next command looks
+for the issue, every import looks before it starts, and there's one last look
+at the end. Once every issue of the import is written, the notes turn into
+ordinary pending saves, which are announced rather than taken back.
+
 ## The local copy
 
 `.ledger/.cache/remote/` holds a copy of every issue, read by the same code as
@@ -130,7 +163,15 @@ command work unchanged.
 Several commands on one machine can run at once, so the copy has a lock. It's
 only held while writing files, never while waiting on the network, so one slow
 request never holds up another command. Every file in the copy is replaced
-whole, so reading needs no lock.
+whole or only added to, so reading needs no lock.
+
+Which version each copy is lives in a table, `etags`, sorted by ID. A save or
+a sync changes a handful of issues out of what may be a hundred thousand, so
+the change is added to a small file beside it, `etags.recent`, and one issue
+is found by binary search. The table is only written again once the recent
+changes pass 128 KB. With that, `ledger note` on 100,000 issues takes 6 to
+7 ms, close to the 4 ms of a local project; rewriting the table on every save
+took 90 ms.
 
 Since requests go out without the lock, two commands can fetch the same issue
 at once and get different versions back. Each answer is only written if the
@@ -155,12 +196,25 @@ and says why.
 
 ## Costs
 
-- An idle command: one `LIST` request.
-- A save: one `PUT` for the issue and one for the log entry, plus a `GET` and
-  a retry for each save that beat it.
-- A full listing: one `LIST` per thousand issues, run in parallel.
-- `show --json` now reads every issue's links to show the ones pointing at
-  this issue, which takes about 60 ms on 100,000 issues (was 3 ms).
+S3 charges for every request (`PUT` and `LIST` cost about ten times as much as
+`GET`) and for data downloaded out of AWS, so ledger sends as few as it can.
+`LEDGER_TRACE=1` lists every request a command sends, and the total.
+
+| What | Requests |
+| --- | --- |
+| A command when nothing changed | 1 `LIST` |
+| A save | 1 `LIST`, 1 `PUT` for the issue, 1 `PUT` for the log |
+| A command that saves _n_ issues | 1 `LIST`, _n_ `PUT`s, 1 `PUT` for the log |
+| The next command on the same machine | 1 `LIST` |
+| A command on another machine after _k_ commands saved | 1 `LIST`, _k_ `GET`s of log entries, a `GET` per changed issue |
+| A full listing (hourly, or `ledger sync`) | 1 `LIST` per thousand issues, plus 1 for the log |
+| A fresh copy | a full listing, plus a `GET` per issue |
+
+A save also costs a `GET` and a retry for each save that beat it, and one
+`PUT` in 256 updates the `head` hint.
+
+`show --json` reads every issue's links to show the ones pointing at this
+issue, which takes about 60 ms on 100,000 issues (was 3 ms).
 
 ## Known limits
 

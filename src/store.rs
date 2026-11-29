@@ -17,6 +17,10 @@
 //! from a folder of Markdown files, and every write goes through `create`,
 //! `create_many` or `update`.
 //!
+//! A project that still uses tk keeps its issues in `.tickets/` instead, in
+//! the same file format. ledger works on that folder as it is, so people can
+//! try ledger before running `ledger migrate` (see migrate.rs).
+//!
 //! Reads are parallel: every command that needs more than one issue loads the
 //! whole directory with rayon, parsing each file on its own thread.
 
@@ -31,10 +35,12 @@ use rayon::prelude::*;
 
 use crate::config::Config;
 use crate::issue::Issue;
-use crate::remote::{Remote, Saved};
+use crate::remote::{self, Remote, Saved, Synced};
 
 pub const LEDGER_DIR: &str = ".ledger";
 pub const ISSUES_DIR: &str = "issues";
+/// Where tk keeps its issues.
+pub const TK_DIR: &str = ".tickets";
 /// Set this to point ledger at a specific `.ledger` directory.
 pub const ENV_DIR: &str = "LEDGER_DIR";
 
@@ -43,27 +49,39 @@ pub const ENV_DIR: &str = "LEDGER_DIR";
 const MAX_SAVE_ATTEMPTS: usize = 16;
 
 pub struct Store {
-    /// The `.ledger` directory.
+    /// The `.ledger` directory, or tk's `.tickets` one.
     pub root: PathBuf,
     /// The folder issues are read from: `.ledger/issues`, or the local copy
     /// of a remote store.
     issues: PathBuf,
     /// Set when the issues live in S3.
     remote: Option<Remote>,
+    /// Set when the issues are in tk's `.tickets` folder.
+    tk: bool,
 }
 
 impl Store {
     /// A store that keeps its issues in `<root>/issues`.
     pub fn local(root: PathBuf) -> Store {
         let issues = root.join(ISSUES_DIR);
-        Store { root, issues, remote: None }
+        Store { root, issues, remote: None, tk: false }
     }
 
-    /// Find the nearest `.ledger` directory, walking up from the current one,
-    /// and open it.
+    /// A store that works on tk's `.tickets` folder as it is.
+    ///
+    /// It skips the index, so ledger leaves nothing behind in a project that
+    /// hasn't moved over. tk projects are small enough that reading every file
+    /// in parallel is quick, and `ledger migrate` brings the index back.
+    pub fn tk(tickets: PathBuf) -> Store {
+        Store { root: tickets.clone(), issues: tickets, remote: None, tk: true }
+    }
+
+    /// Find the nearest `.ledger` (or tk `.tickets`) folder, walking up from
+    /// the current one, and open it.
     pub fn discover() -> Result<Store> {
-        match find_root()? {
-            Some(root) => Store::open(root),
+        match find()? {
+            Some(Found::Ledger(root)) => Store::open(root),
+            Some(Found::Tk(tickets)) => Ok(Store::tk(tickets)),
             None => bail!(
                 "this isn't a ledger project yet (no {LEDGER_DIR} folder here or in any parent)\n\
                  hint: run `ledger init` to start one, or `ledger create \"Your first issue\"`"
@@ -76,12 +94,30 @@ impl Store {
     /// The project root is the nearest folder containing `.git`, falling back
     /// to the current directory.
     pub fn discover_or_init() -> Result<(Store, bool)> {
-        if let Some(root) = find_root()? {
-            return Ok((Store::open(root)?, false));
+        match find()? {
+            Some(Found::Ledger(root)) => return Ok((Store::open(root)?, false)),
+            Some(Found::Tk(tickets)) => return Ok((Store::tk(tickets), false)),
+            None => {}
         }
         let cwd = std::env::current_dir().context("couldn't read the current directory")?;
         let root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&cwd);
         Ok((Store::init(root)?, true))
+    }
+
+    /// Find the store, like `discover`. If it's in S3, check every issue
+    /// rather than reading the change log, and say what that found.
+    pub fn discover_listing_everything() -> Result<(Store, Option<Synced>)> {
+        let Some(Found::Ledger(root)) = find()? else {
+            return Ok((Store::discover()?, None));
+        };
+        let config = Config::load(&root)?;
+        if config.store.is_none() {
+            return Ok((Store::local(root), None));
+        }
+        let remote = Remote::connect(&root, &config)?;
+        let synced = remote.sync(true)?;
+        let issues = remote.issues_dir();
+        Ok((Store { root, issues, remote: Some(remote), tk: false }, Some(synced)))
     }
 
     /// Open a `.ledger` folder. If its config names a remote store, connect
@@ -104,14 +140,14 @@ impl Store {
             eprintln!("{} {first}, so this is the copy from {when}", crate::render::yellow("warning:"));
         }
         let issues = remote.issues_dir();
-        Ok(Store { root, issues, remote: Some(remote) })
+        Ok(Store { root, issues, remote: Some(remote), tk: false })
     }
 
     /// A store whose issues live in `remote`, already synced.
     #[cfg(test)]
     pub(crate) fn with_remote(root: PathBuf, remote: Remote) -> Store {
         let issues = remote.issues_dir();
-        Store { root, issues, remote: Some(remote) }
+        Store { root, issues, remote: Some(remote), tk: false }
     }
 
     /// Create `.ledger/issues` inside `project`.
@@ -131,7 +167,8 @@ impl Store {
         self.issues.clone()
     }
 
-    /// The folder that contains `.ledger`, used to build ID prefixes.
+    /// The folder that contains `.ledger` (or `.tickets`), used to build ID
+    /// prefixes.
     pub fn project_name(&self) -> String {
         let abs = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         abs.parent()
@@ -153,10 +190,15 @@ impl Store {
     /// since the last run. Set `LEDGER_NO_INDEX=1` to read every file instead.
     /// Issues returned here are summaries: no body, and never saved.
     pub fn load_all(&self) -> Result<Issues> {
-        if std::env::var_os(crate::index::ENV_DISABLE).is_some_and(|v| !v.is_empty() && v != "0") {
+        if !self.uses_index() {
             return self.load_all_files();
         }
         crate::index::load(self)
+    }
+
+    /// Whether reads go through the index (see `index.rs`).
+    fn uses_index(&self) -> bool {
+        !self.tk && !std::env::var_os(crate::index::ENV_DISABLE).is_some_and(|v| !v.is_empty() && v != "0")
     }
 
     /// Read and parse every issue file in full, in parallel.
@@ -204,7 +246,7 @@ impl Store {
             return Ok(exact);
         }
         let dir = self.issues_dir();
-        let listing = match crate::index::cached_names(self) {
+        let listing = match self.uses_index().then(|| crate::index::cached_names(self)).flatten() {
             Some(listing) => listing,
             None => list(&dir).with_context(|| format!("couldn't read {}", dir.display()))?,
         };
@@ -254,9 +296,13 @@ impl Store {
         // issue, so a copy that's out of date can never be saved as if it
         // were the latest.
         let mut seen: Vec<String> = issue.version.iter().cloned().collect();
+        // One name for the change, however many tries it takes: a try whose
+        // request lands late is then recognised by the next one, instead of
+        // the change being made again on top of it.
+        let name = remote::new_name();
         for _ in 0..MAX_SAVE_ATTEMPTS {
             let text = issue.to_file_string();
-            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen)? {
+            match remote.put_issue(&id, &text, issue.version.as_deref(), &seen, &name)? {
                 Saved::Done { etag, newer } => {
                     // The store already has a later version that includes
                     // this change; show that one.
@@ -288,6 +334,15 @@ impl Store {
         bail!("couldn't save {id}, because someone else kept saving it first\nhint: try again in a moment")
     }
 
+    /// Run `work`, which saves several issues. In an S3 store, their saves
+    /// are announced in one log entry at the end, rather than one each.
+    pub fn together<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        match &self.remote {
+            Some(remote) => remote.together(work),
+            None => work(),
+        }
+    }
+
     /// Save a new issue. When the issues live in S3 and its ID turns out to
     /// be taken, it gets a new one.
     pub fn create(&self, issue: &mut Issue) -> Result<()> {
@@ -295,9 +350,10 @@ impl Store {
             return self.save(issue);
         };
         let mut tried = HashSet::new();
+        let name = remote::new_name();
         for _ in 0..MAX_SAVE_ATTEMPTS {
             tried.insert(issue.id().to_string());
-            match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[])? {
+            match remote.put_issue(issue.id(), &issue.to_file_string(), None, &[], &name)? {
                 Saved::Done { etag, .. } => {
                     issue.version = Some(etag);
                     return Ok(());
@@ -385,18 +441,38 @@ impl Store {
     }
 }
 
-/// The nearest `.ledger` folder: `LEDGER_DIR`, or the current folder or one
-/// of its parents.
-pub fn find_root() -> Result<Option<PathBuf>> {
+/// Where a project keeps its issues.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// A `.ledger` folder.
+    Ledger(PathBuf),
+    /// tk's `.tickets` folder, in a project without a `.ledger` one.
+    Tk(PathBuf),
+}
+
+/// The nearest folder of issues: `LEDGER_DIR`, or a `.ledger` or tk
+/// `.tickets` folder in the current folder or one of its parents. When one
+/// folder holds both, `.ledger` wins.
+pub fn find() -> Result<Option<Found>> {
     if let Some(dir) = std::env::var_os(ENV_DIR).filter(|v| !v.is_empty()) {
         let root = PathBuf::from(dir);
         if !root.is_dir() {
             bail!("{ENV_DIR} points to {}, which isn't a directory", root.display());
         }
-        return Ok(Some(root));
+        return Ok(Some(Found::Ledger(root)));
     }
     let cwd = std::env::current_dir().context("couldn't read the current directory")?;
-    Ok(cwd.ancestors().map(|dir| dir.join(LEDGER_DIR)).find(|candidate| candidate.is_dir()))
+    for dir in cwd.ancestors() {
+        let ledger = dir.join(LEDGER_DIR);
+        if ledger.is_dir() {
+            return Ok(Some(Found::Ledger(ledger)));
+        }
+        let tickets = dir.join(TK_DIR);
+        if tickets.is_dir() {
+            return Ok(Some(Found::Tk(tickets)));
+        }
+    }
+    Ok(None)
 }
 
 /// Give the issue with ID `from` the ID `to`, and point every reference to it
