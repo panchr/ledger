@@ -38,8 +38,8 @@ mise use -g github:panchr/ledger
 
 Or download a binary from the
 [releases page](https://github.com/panchr/ledger/releases) (Linux, macOS, and
-Windows), or build from source with a recent
-[Rust toolchain](https://rustup.rs):
+Windows), or build from source with
+[Rust](https://rustup.rs) 1.89 or newer:
 
 ```sh
 cargo install --git https://github.com/panchr/ledger
