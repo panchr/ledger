@@ -4,6 +4,11 @@ ledger is built in small steps. Each step ships as its own pull request with
 tests, and anything that touches speed comes with before-and-after numbers
 from the benchmarks.
 
+Step 1 is done, along with two pieces pulled forward from later: keeping
+issues in an S3 bucket instead of git (see [remote store](design/remote-store.md)),
+and working on `tk` projects as they are, with `ledger migrate` to move them
+over. Step 2 is next.
+
 ```mermaid
 flowchart LR
     A["1. Core CLI"] --> B["2. ledger's own format"]
@@ -12,7 +17,7 @@ flowchart LR
     D --> E["5. Web interface"]
 ```
 
-## 1. Core CLI
+## 1. Core CLI (done)
 
 A Rust command-line tool, `ledger`, that manages issues stored as Markdown
 files with YAML frontmatter.
@@ -39,8 +44,10 @@ Move from the simple ticket format to the full [data model](design/data-model.md
 - `updated`, `started` and `completed` timestamps.
 - Comments as one file each, so concurrent comments never conflict.
 - `.ledger/config.yaml` for teams, states, labels and members.
-- Read existing `tk` projects (`.tickets/`) out of the box, and convert them
-  with `ledger migrate`.
+- Have `ledger migrate` convert `tk` projects into the new format too:
+  dependencies, notes as comment files, and priority words. Today it moves
+  issues into `.ledger/` with only small changes, such as tk's `done` status
+  becoming `closed`.
 
 ## 3. Agent workflows
 

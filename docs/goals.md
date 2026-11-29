@@ -2,8 +2,9 @@
 
 ## What ledger is
 
-ledger is an open-source issue tracker whose source of truth is plain files
-in your git repository. It's built for two kinds of users from day one:
+ledger is an open-source issue tracker whose source of truth is plain files:
+in your git repository by default, or in an S3 bucket when a team wants one
+shared set. It's built for two kinds of users from day one:
 
 - **People** at a terminal or in an editor, who read issues, review changes
   to them in pull requests, and expect it to feel quick and friendly.
@@ -21,9 +22,12 @@ In priority order. When two goals conflict, the higher one wins.
 1. **Readable by people.** CLI output, errors, help, docs and the issue files
    themselves read like plain English. Errors say what to do next. Files stay
    pleasant in a diff.
-2. **The repo is the source of truth.** Issues are plain files in git, with no
-   required server, database or account. Anything else, such as an index or a
-   web app, is derived from the files and safe to throw away.
+2. **Plain files are the source of truth.** Issues are plain files, in git by
+   default, with no required server, database or account. A team that wants
+   every clone to see changes at once can keep the same files in an S3 bucket
+   it already has (see [remote store](design/remote-store.md)). Anything
+   else, such as an index or a web app, is derived from the files and safe to
+   throw away.
 3. **Branches merge cleanly.** Two people or agents working on separate
    branches rarely touch the same file: random IDs, one file per record,
    relations stored on one side only.
@@ -36,7 +40,8 @@ In priority order. When two goals conflict, the higher one wins.
 
 Not goals, for now:
 
-- A hosted service, or real-time sync between machines. git is the sync.
+- A hosted service, or a server of our own to run. git is the sync, or the
+  bucket is.
 - A database as the source of truth.
 - Every hosted feature. We add entities when a real workflow needs them.
 
