@@ -96,6 +96,7 @@ ge9` finds `led-ge9d`.
 | `edit <ID>` | Open the issue file in `$VISUAL` or `$EDITOR`. |
 | `import <FILE>` | Create many issues at once from a YAML plan. See below. |
 | `sync` | With issues in S3, check the whole store for changes now. See below. |
+| `migrate` | Move a tk project's issues from `.tickets/` into `.ledger/`. Add `--dry-run` to check first. See below. |
 
 Filters work on `list`, `ready`, `blocked`, and `closed`: `--assignee`, `--tag`
 (`-T`), and `--type`.
@@ -235,12 +236,21 @@ Credentials never go in the config. ledger reads `AWS_ACCESS_KEY_ID` and
 
 ### Coming from `tk`
 
-ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket) and,
-for now, uses the same file format, so moving over is one command:
+ledger started as a Rust port of [`tk`](https://github.com/wedow/ticket), and
+works on tk projects as they are: in a project with a `.tickets/` folder and no
+`.ledger/`, every command reads and saves the issues in `.tickets/`. When
+you're ready to move over:
 
 ```sh
-mkdir -p .ledger && git mv .tickets .ledger/issues
+ledger migrate --dry-run    # check every issue and see what would happen
+ledger migrate              # move them into .ledger/issues
+git add -A .tickets .ledger # so git shows each file as moved
 ```
+
+Every issue keeps its ID, so references between issues still work. Most files
+move unchanged; the rest are rewritten in ledger's format (tk's `done` status
+becomes `closed`, for example). Every issue is checked before anything moves,
+and if a migrate stops partway, running it again finishes the job.
 
 ## Performance
 

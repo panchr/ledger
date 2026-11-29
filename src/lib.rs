@@ -9,6 +9,7 @@ pub mod graph;
 pub mod import;
 pub mod index;
 pub mod issue;
+pub mod migrate;
 pub mod remote;
 pub mod render;
 pub mod s3;

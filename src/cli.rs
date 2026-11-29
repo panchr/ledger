@@ -149,6 +149,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+
+    /// Move a tk project's issues from .tickets/ into .ledger/
+    #[command(after_help = MIGRATE_HELP)]
+    Migrate {
+        /// Check every issue and show what would move, without changing anything
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -187,6 +195,18 @@ Examples:
   ledger init --store s3://my-bucket/issues/web-app
   ledger init --store s3://ledger --endpoint https://<account>.r2.cloudflarestorage.com --region auto
   ledger init --store s3://ledger --endpoint http://localhost:9000    # MinIO";
+
+const MIGRATE_HELP: &str = "\
+Until you migrate, ledger works on .tickets/ as it is, so you can try it first.
+
+Every issue keeps its ID, so references between issues keep working. Most files
+move unchanged; the rest are rewritten in ledger's format (for example,
+`status: done` becomes `status: closed`). Every issue is checked before anything
+moves, and if a migrate stops partway, running it again finishes the job.
+
+Examples:
+  ledger migrate --dry-run    # check every issue and show what would happen
+  ledger migrate";
 
 #[derive(Args)]
 pub struct InitArgs {

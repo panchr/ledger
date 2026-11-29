@@ -68,6 +68,7 @@ fn run(command: Command) -> Result<()> {
         Command::Edit { id } => edit(&id),
         Command::Sync => sync(),
         Command::Import { file, dry_run, json } => import(&file, dry_run, json),
+        Command::Migrate { dry_run } => migrate(dry_run),
     }
 }
 
@@ -94,8 +95,25 @@ fn git_user_name() -> Option<String> {
 // ------------------------------------------------------------- commands ----
 
 fn init(args: InitArgs) -> Result<()> {
+    let found = match store::find()? {
+        // A `.ledger` here would hide every tk issue, so point to migrate instead.
+        Some(store::Found::Tk(tickets)) => {
+            if args.store.is_some() {
+                bail!(
+                    "this project's issues are in tk's {} folder\n\
+                     hint: run `ledger migrate` to move them into .ledger first, then run this again",
+                    tickets.display()
+                );
+            }
+            println!("Already tracking issues in {}, tk's folder", tickets.display());
+            println!("{}", dim("ledger works on it as it is. Run `ledger migrate` to move the issues into .ledger."));
+            return Ok(());
+        }
+        Some(store::Found::Ledger(root)) => Some(root),
+        None => None,
+    };
     let Some(url) = args.store else {
-        if let Some(root) = store::find_root()? {
+        if let Some(root) = found {
             match config::Config::load(&root)?.store {
                 Some(url) => println!("Already keeping issues in {url}"),
                 None => println!("Already tracking issues in {}", root.display()),
@@ -108,7 +126,7 @@ fn init(args: InitArgs) -> Result<()> {
         return Ok(());
     };
     let url = config::S3Url::parse(&url)?;
-    let root = match store::find_root()? {
+    let root = match found {
         Some(root) => root,
         None => {
             let root = std::env::current_dir()?.join(store::LEDGER_DIR);
@@ -663,6 +681,61 @@ fn run_editor(path: &std::path::Path) -> Result<()> {
         .with_context(|| format!("couldn't start your editor ({editor})"))?;
     if !status.success() {
         bail!("{editor} exited with {status}");
+    }
+    Ok(())
+}
+
+fn migrate(dry_run: bool) -> Result<()> {
+    let Some(plan) = ledger::migrate::plan()? else {
+        println!("Nothing to migrate: this project already keeps its issues in .ledger.");
+        return Ok(());
+    };
+    let short = |path: &std::path::Path| ledger::migrate::short(path, &plan.project);
+    let (from, to) = (short(&plan.from), short(&plan.to));
+    let count = plan.moves.len();
+    let issues = if count == 1 { "1 issue".to_string() } else { format!("{count} issues") };
+    if dry_run {
+        if count == 0 {
+            println!(
+                "{from} has no issues in it, so there's nothing to move. {}",
+                dim("(dry run: nothing was changed)")
+            );
+        } else {
+            println!("Would move {issues} from {from} to {to}. {}", dim("(dry run: nothing was changed)"));
+        }
+        if plan.rewritten() > 0 {
+            println!("Would rewrite {} in ledger's format along the way.", plan.rewritten());
+        }
+        return Ok(());
+    }
+
+    let moved = ledger::migrate::run(&plan)?;
+    if count == 0 {
+        println!("{from} had no issues in it, so there was nothing to move. New issues will go in {to}.");
+    } else {
+        println!("Moved {issues} from {from} to {to}");
+    }
+    if plan.rewritten() > 0 {
+        println!("Rewrote {} in ledger's format along the way.", plan.rewritten());
+    }
+    if plan.already() > 0 {
+        println!("{} had already been moved by a migrate that stopped partway.", plan.already());
+    }
+    if !moved.left.is_empty() {
+        eprintln!(
+            "{} {from} still holds files that aren't issues, so it's still there: {}",
+            yellow("note:"),
+            moved.left.join(", ")
+        );
+    }
+    if plan.project.ancestors().any(|dir| dir.join(".git").exists()) {
+        println!(
+            "{}",
+            dim(&format!(
+                "Next: git add -A {from} {}, then commit, so git shows the files as moved.",
+                short(plan.to.parent().unwrap_or(&plan.to))
+            ))
+        );
     }
     Ok(())
 }
