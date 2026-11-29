@@ -57,11 +57,16 @@
 //! names the version the copy already is, and the cursor only moves past
 //! entries once everything they name is written down.
 //!
-//! The log is only a hint about what to fetch. Every ten minutes, or when the
-//! log can't be trusted, ledger lists every issue object instead and fetches
-//! whatever differs from its copy. That catches anything the log missed: an
-//! object edited by hand in the bucket, or a save whose log entry was never
-//! written because the machine died in between.
+//! The log is only a hint about what to fetch. Every hour, on `ledger sync`,
+//! or when the log can't be trusted, ledger lists every issue object instead
+//! and fetches whatever differs from its copy. That catches anything the log
+//! missed: an object edited by hand in the bucket, or a save whose log entry
+//! was never written because the machine died in between.
+//!
+//! A command that saves several issues adds one entry for all of them (see
+//! `together`). When its entry is the very next one this copy would read,
+//! the cursor moves past it straight away, since the copy already holds what
+//! it names, so the next command doesn't fetch its own news.
 //!
 //! # Saving
 //!
@@ -127,6 +132,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -140,8 +146,11 @@ use crate::s3::{self, Client, Condition, Get, Put};
 use crate::trace;
 use crate::versions::{Known, Versions};
 
-/// How often to list every issue, as a check on the log.
-const LIST_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How often to list every issue, as a check on the log. A listing costs a
+/// request per thousand issues and downloads about 200 bytes per issue, and
+/// the log already brings every save made by ledger, so this is only for the
+/// rare change it misses.
+const LIST_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How long a hole in the log may stay before it's treated as permanent.
 const HOLE_PATIENCE: Duration = Duration::from_secs(60);
 /// A pending save older than this is announced by whichever command comes
@@ -310,6 +319,12 @@ pub struct Remote {
     /// The version of each issue as this command last saw it, for its
     /// history, which a save on top of that version passes on.
     loaded: Mutex<HashMap<String, Known>>,
+    /// The last log entry this command added. Its next entry goes after it,
+    /// rather than trying every number up to it and finding them taken.
+    last_entry: AtomicU64,
+    /// While saves are being gathered into one log entry (see `together`),
+    /// the issues saved so far, with their new versions.
+    gathered: Mutex<Option<Vec<(String, String)>>>,
 }
 
 impl Remote {
@@ -351,6 +366,8 @@ impl Remote {
             dir: root.join(".cache").join("remote"),
             root: root.to_path_buf(),
             loaded: Mutex::new(HashMap::new()),
+            last_entry: AtomicU64::new(0),
+            gathered: Mutex::new(None),
         })
     }
 
@@ -656,9 +673,18 @@ impl Remote {
         // issue already known and list the pieces at once. Each piece covers
         // the keys after its start, up to and including its end, so together
         // they cover everything, new keys included.
+        //
+        // Each piece but the last ends at a thousandth known key, so with no
+        // new issues it fits in one request. The last also takes in any new
+        // keys after the final known one.
         let mut ids: Vec<&str> = known.keys().map(String::as_str).collect();
         ids.sort_unstable();
-        let bounds: Vec<String> = ids.iter().step_by(LIST_PAGE).skip(1).map(|id| self.issue_key(id)).collect();
+        let bounds: Vec<String> = ids[..ids.len().saturating_sub(1)]
+            .iter()
+            .skip(LIST_PAGE - 1)
+            .step_by(LIST_PAGE)
+            .map(|id| self.issue_key(id))
+            .collect();
         let mut ranges: Vec<(Option<&str>, Option<&str>)> = Vec::with_capacity(bounds.len() + 1);
         let mut start = None;
         for bound in &bounds {
@@ -687,6 +713,13 @@ impl Remote {
                     break;
                 }
                 out.push(object);
+            }
+            // A page that ends exactly at `until` is the whole range, so don't
+            // ask for the next one.
+            if let (Some(until), Some(last)) = (until, out.last())
+                && last.key.as_str() >= until
+            {
+                done = true;
             }
             if done {
                 return Ok(out);
@@ -1147,14 +1180,17 @@ impl Remote {
             }
             self.record_versions(&held, &changes)?;
         }
-        let lines: String = written.iter().map(|w| format!("{} {}\n", w.id, w.etag)).collect();
-        let ids: Vec<&str> = written.iter().map(|w| w.id).collect();
-        match self.append_log(&lines, self.read_state().seq) {
-            Ok(_) => self.drop_pending(&ids)?,
-            Err(e) => eprintln!(
-                "warning: saved, but couldn't add the change to the log ({e:#}), so other copies may take a few \
-                 minutes to see it"
-            ),
+        let saves: Vec<(String, String)> = written.iter().map(|w| (w.id.to_string(), w.etag.to_string())).collect();
+        // Inside `together`, the entry waits for the command's other saves.
+        let saves = match self.gathered.lock().unwrap().as_mut() {
+            Some(gathered) => {
+                gathered.extend(saves);
+                Vec::new()
+            }
+            None => saves,
+        };
+        if !saves.is_empty() {
+            self.announce(&saves)?;
         }
         if !unsure.is_empty() {
             // Best effort: the log entry just written fixes it next time.
@@ -1164,12 +1200,86 @@ impl Remote {
         Ok(())
     }
 
-    /// Add an entry to the log, at the first free number after `after`.
+    /// Run `work`, and add one log entry for every save it makes, at the
+    /// end, rather than one entry per save. A command that changes several
+    /// issues then writes the log once, and other copies read it once.
+    ///
+    /// Each save is still noted in `pending` as it starts, so if this
+    /// process dies before the end, a later command announces them.
+    pub fn together<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        {
+            let mut gathered = self.gathered.lock().unwrap();
+            if gathered.is_some() {
+                drop(gathered);
+                return work();
+            }
+            *gathered = Some(Vec::new());
+        }
+        let result = work();
+        let gathered = self.gathered.lock().unwrap().take().unwrap_or_default();
+        let announced = if gathered.is_empty() { Ok(()) } else { self.announce(&gathered) };
+        let value = result?;
+        announced?;
+        Ok(value)
+    }
+
+    /// Add a log entry naming these saves (`(id, etag)`), so other copies
+    /// fetch them.
+    fn announce(&self, saves: &[(String, String)]) -> Result<()> {
+        // A later save of an issue replaces an earlier one in the same entry.
+        let mut at: HashMap<&str, usize> = HashMap::with_capacity(saves.len());
+        let mut latest: Vec<(&str, &str)> = Vec::with_capacity(saves.len());
+        for (id, etag) in saves {
+            match at.entry(id) {
+                Entry::Occupied(i) => latest[*i.get()].1 = etag,
+                Entry::Vacant(slot) => {
+                    slot.insert(latest.len());
+                    latest.push((id, etag));
+                }
+            }
+        }
+        let lines: String = latest.iter().map(|(id, etag)| format!("{id} {etag}\n")).collect();
+        let ids: Vec<&str> = latest.iter().map(|(id, _)| *id).collect();
+        match self.append_log(&lines, self.read_state().seq) {
+            Ok(seq) => {
+                self.drop_pending(&ids)?;
+                self.read_past(seq, &latest)?;
+            }
+            Err(e) => eprintln!(
+                "warning: saved, but couldn't add the change to the log ({e:#}), so other copies may take a few \
+                 minutes to see it"
+            ),
+        }
+        Ok(())
+    }
+
+    /// The log entry at `seq`, just added, names only versions that were
+    /// saved from here. If it's the next one this copy would read, and the
+    /// copy holds every version it names, move the cursor past it. Otherwise
+    /// the next command would fetch it only to find nothing new.
+    fn read_past(&self, seq: u64, saves: &[(&str, &str)]) -> Result<()> {
+        let held = self.lock(true)?;
+        let mut state = self.read_state();
+        if state.source != self.source || state.seq + 1 != seq {
+            return Ok(());
+        }
+        let ids: Vec<&str> = saves.iter().map(|(id, _)| *id).collect();
+        let etags = self.versions.of(&ids);
+        if saves.iter().all(|(id, etag)| etags.get(*id).is_some_and(|k| k.etag == *etag)) {
+            state.seq = seq;
+            self.write_state(&held, &state)?;
+        }
+        Ok(())
+    }
+
+    /// Add an entry to the log, at the first free number after `after` (or
+    /// after this command's last entry, if that's later).
     fn append_log(&self, lines: &str, after: u64) -> Result<u64> {
-        let mut seq = after + 1;
+        let mut seq = after.max(self.last_entry.load(Relaxed)) + 1;
         for attempt in 1..=64 {
             match self.client.put(&self.log_key(seq), lines.as_bytes(), Condition::Create, TEXT)? {
                 Put::Done(_) => {
+                    self.last_entry.fetch_max(seq, Relaxed);
                     if seq.is_multiple_of(HEAD_EVERY) {
                         // Only a hint, so it doesn't matter if this fails or
                         // races with another.

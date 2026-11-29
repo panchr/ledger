@@ -87,6 +87,16 @@ nothing changed. Each new entry names issues to fetch, and each is fetched with
 `If-None-Match` on the copy's ETag, so a version already on disk costs no
 download.
 
+A command that changes several issues (`ledger close a b c`, say) adds one
+entry for all of them at the end, so it writes the log once and every other
+copy reads it once. Each save is still noted in `pending` as it starts, so if
+the command dies first, a later one announces them.
+
+A copy doesn't read back its own entries. If a command's entry is the very
+next one its copy would read, and the copy holds every version it names, the
+cursor moves past it at once. When another entry could have come first, it
+doesn't: that entry may name a later version of the same issue.
+
 An entry is added after its save lands, so the log isn't in the order of the
 saves: a client that's held up in between can add its entry after the entry
 for a later save of the same issue. So an entry is never taken as proof that
@@ -109,11 +119,15 @@ number, which costs one retry.
 
 ### The log is a hint, not the truth
 
-Every ten minutes, or on `ledger sync`, or when the log can't be trusted,
-ledger lists every issue object and fetches whatever differs from its copy.
-That catches anything the log missed: a file edited with another tool, or a
-save whose log entry was never written because the machine died in between.
-Listing runs in parallel over ranges of keys, a thousand keys a request.
+Once an hour, or on `ledger sync`, or when the log can't be trusted, ledger
+lists every issue object and fetches whatever differs from its copy. That
+catches anything the log missed: a file edited with another tool, or a save
+whose log entry was never written because the machine died in between.
+Listing runs in parallel over ranges of keys. Each range ends at a thousandth
+known key, so it fits in one request, and a full listing costs one request per
+thousand issues. It's hourly rather than more often because it's the most
+expensive thing ledger does: about 100 requests and 20 MB of download for
+100,000 issues, and the log already brings everything ledger itself saves.
 
 A save that landed but whose log entry hasn't been written yet is recorded in
 a local `pending` file first. If the command dies, the next command on that
@@ -182,12 +196,25 @@ and says why.
 
 ## Costs
 
-- An idle command: one `LIST` request.
-- A save: one `PUT` for the issue and one for the log entry, plus a `GET` and
-  a retry for each save that beat it.
-- A full listing: one `LIST` per thousand issues, run in parallel.
-- `show --json` now reads every issue's links to show the ones pointing at
-  this issue, which takes about 60 ms on 100,000 issues (was 3 ms).
+S3 charges for every request (`PUT` and `LIST` cost about ten times as much as
+`GET`) and for data downloaded out of AWS, so ledger sends as few as it can.
+`LEDGER_TRACE=1` lists every request a command sends, and the total.
+
+| What | Requests |
+| --- | --- |
+| A command when nothing changed | 1 `LIST` |
+| A save | 1 `LIST`, 1 `PUT` for the issue, 1 `PUT` for the log |
+| A command that saves _n_ issues | 1 `LIST`, _n_ `PUT`s, 1 `PUT` for the log |
+| The next command on the same machine | 1 `LIST` |
+| A command on another machine after _k_ commands saved | 1 `LIST`, _k_ `GET`s of log entries, a `GET` per changed issue |
+| A full listing (hourly, or `ledger sync`) | 1 `LIST` per thousand issues, plus 1 for the log |
+| A fresh copy | a full listing, plus a `GET` per issue |
+
+A save also costs a `GET` and a retry for each save that beat it, and one
+`PUT` in 256 updates the `head` hint.
+
+`show --json` reads every issue's links to show the ones pointing at this
+issue, which takes about 60 ms on 100,000 issues (was 3 ms).
 
 ## Known limits
 

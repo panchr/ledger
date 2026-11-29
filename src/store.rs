@@ -35,7 +35,7 @@ use rayon::prelude::*;
 
 use crate::config::Config;
 use crate::issue::Issue;
-use crate::remote::{self, Remote, Saved};
+use crate::remote::{self, Remote, Saved, Synced};
 
 pub const LEDGER_DIR: &str = ".ledger";
 pub const ISSUES_DIR: &str = "issues";
@@ -102,6 +102,22 @@ impl Store {
         let cwd = std::env::current_dir().context("couldn't read the current directory")?;
         let root = cwd.ancestors().find(|d| d.join(".git").exists()).unwrap_or(&cwd);
         Ok((Store::init(root)?, true))
+    }
+
+    /// Find the store, like `discover`. If it's in S3, check every issue
+    /// rather than reading the change log, and say what that found.
+    pub fn discover_listing_everything() -> Result<(Store, Option<Synced>)> {
+        let Some(Found::Ledger(root)) = find()? else {
+            return Ok((Store::discover()?, None));
+        };
+        let config = Config::load(&root)?;
+        if config.store.is_none() {
+            return Ok((Store::local(root), None));
+        }
+        let remote = Remote::connect(&root, &config)?;
+        let synced = remote.sync(true)?;
+        let issues = remote.issues_dir();
+        Ok((Store { root, issues, remote: Some(remote), tk: false }, Some(synced)))
     }
 
     /// Open a `.ledger` folder. If its config names a remote store, connect
@@ -316,6 +332,15 @@ impl Store {
         }
         remote.abandon(&id)?;
         bail!("couldn't save {id}, because someone else kept saving it first\nhint: try again in a moment")
+    }
+
+    /// Run `work`, which saves several issues. In an S3 store, their saves
+    /// are announced in one log entry at the end, rather than one each.
+    pub fn together<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        match &self.remote {
+            Some(remote) => remote.together(work),
+            None => work(),
+        }
     }
 
     /// Save a new issue. When the issues live in S3 and its ID turns out to

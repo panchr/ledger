@@ -230,7 +230,10 @@ Credentials never go in the config. ledger reads `AWS_ACCESS_KEY_ID` and
 - **Offline, reads still work** from the local copy, with a warning saying how
   old it is. Saves need the store.
 - `ledger sync` checks every issue in the store, which catches files changed
-  with other tools. ledger also does this on its own every ten minutes.
+  with other tools. ledger also does this on its own once an hour.
+- **Requests are kept to a minimum**, since the service charges for each one.
+  A command that changes nothing sends one; a save sends one more for each
+  issue it changes, plus one for the change log.
 
 [Remote store](docs/design/remote-store.md) explains how it works.
 
@@ -282,7 +285,9 @@ at least 10 runs:
 | The same first run, with nothing in the file cache | about 1 s |
 
 Set `LEDGER_NO_INDEX=1` to skip the index and read every file, and
-`LEDGER_TRACE=1` to see how long each step of a command takes.
+`LEDGER_TRACE=1` to see how long each step of a command takes. In an S3
+project, the trace also lists every request, and ends with how many were sent
+and how many bytes they carried.
 
 ### Running the benchmarks
 

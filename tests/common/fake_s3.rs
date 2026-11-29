@@ -83,6 +83,13 @@ pub struct Shared {
     /// zero is applied but never answered, and the service is offline from
     /// then on, like a network that drops in the middle of a command.
     pub die_after_writes: AtomicUsize,
+    /// Make this many of the next writes whose key contains `pause_match`
+    /// wait until `resume`, before they're applied, like a client held up
+    /// just before sending them. `paused` counts the ones waiting.
+    pub pause_writes: AtomicUsize,
+    pub pause_match: Mutex<String>,
+    pub paused: AtomicUsize,
+    resumed: AtomicBool,
 }
 
 pub struct FakeS3 {
@@ -158,6 +165,26 @@ impl FakeS3 {
     pub fn release_held(&self) {
         self.shared.release_held();
     }
+
+    /// Make the next `count` writes to keys containing `matching` wait until
+    /// `resume`.
+    pub fn pause_writes(&self, count: usize, matching: &str) {
+        *self.shared.pause_match.lock().unwrap() = matching.to_string();
+        self.shared.resumed.store(false, Ordering::SeqCst);
+        self.shared.pause_writes.store(count, Ordering::SeqCst);
+    }
+
+    /// Wait until `count` paused writes are waiting.
+    pub fn wait_for_paused(&self, count: usize) {
+        while self.shared.paused.load(Ordering::SeqCst) < count {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Let every paused write go on.
+    pub fn resume(&self) {
+        self.shared.resumed.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -224,6 +251,16 @@ fn handle(stream: TcpStream, shared: &Shared) -> std::io::Result<()> {
     {
         shared.held.lock().unwrap().push(request);
         return Ok(()); // Hang up; the write is still on its way.
+    }
+    if request.method == "PUT"
+        && request.path.contains(shared.pause_match.lock().unwrap().as_str())
+        && take_one(&shared.pause_writes)
+    {
+        shared.paused.fetch_add(1, Ordering::SeqCst);
+        while !shared.resumed.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        shared.paused.fetch_sub(1, Ordering::SeqCst);
     }
     if take_one(&shared.stall_next) || is_nth(nth, &shared.stall_every) {
         std::thread::sleep(Duration::from_millis(shared.stall_ms.load(Ordering::SeqCst)));

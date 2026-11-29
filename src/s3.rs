@@ -12,6 +12,7 @@
 //! failed) as values, and everything else as an error a person can act on.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -23,6 +24,31 @@ use sha2::{Digest, Sha256};
 const ATTEMPTS: u32 = 4;
 /// The most a single response body may be. Issue files are far smaller.
 const MAX_BODY: u64 = 64 << 20;
+
+// What this process has sent so far, for `LEDGER_TRACE`. The service
+// charges for every request, retries included, so each try counts.
+static LISTS: AtomicU64 = AtomicU64::new(0);
+static OTHERS: AtomicU64 = AtomicU64::new(0);
+static BYTES_UP: AtomicU64 = AtomicU64::new(0);
+static BYTES_DOWN: AtomicU64 = AtomicU64::new(0);
+
+/// The requests sent so far, and the bytes of the bodies sent and received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Totals {
+    pub lists: u64,
+    pub others: u64,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+}
+
+pub fn totals() -> Totals {
+    Totals {
+        lists: LISTS.load(Relaxed),
+        others: OTHERS.load(Relaxed),
+        bytes_up: BYTES_UP.load(Relaxed),
+        bytes_down: BYTES_DOWN.load(Relaxed),
+    }
+}
 
 /// Keys that sign requests.
 #[derive(Clone)]
@@ -404,6 +430,7 @@ impl Client {
         extra: &[(&str, String)],
         body: &[u8],
     ) -> std::result::Result<Response, ureq::Error> {
+        let up = body.len();
         let (host, path) = if self.endpoint.path_style {
             (self.endpoint.host.clone(), format!("/{}/{}", self.bucket, uri_encode(key, false)))
         } else {
@@ -460,6 +487,14 @@ impl Client {
         } else {
             response.body_mut().with_config().limit(MAX_BODY).read_to_vec()?
         };
+        let listing = method == "GET" && key.is_empty();
+        if listing { &LISTS } else { &OTHERS }.fetch_add(1, Relaxed);
+        BYTES_UP.fetch_add(up as u64, Relaxed);
+        BYTES_DOWN.fetch_add(body.len() as u64, Relaxed);
+        crate::trace::mark(|| {
+            let what = if listing { format!("LIST {query}") } else { format!("{method} {key}") };
+            format!("S3 {what}: {status}, {up} B up, {} B down", body.len())
+        });
         Ok(Response { status, etag, last_modified, date, bucket_region, saves, body })
     }
 
