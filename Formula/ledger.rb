@@ -2,11 +2,34 @@
 class Ledger < Formula
   desc "Fast, human-friendly issue tracker that lives in your repository"
   homepage "https://github.com/panchr/ledger"
+  version "0.1.0"
   license "MIT"
 
   head do
     url "https://github.com/panchr/ledger.git", branch: "main"
     depends_on "rust" => :build
+  end
+
+  on_macos do
+    on_arm do
+      url "https://github.com/panchr/ledger/releases/download/v0.1.0/ledger-v0.1.0-aarch64-apple-darwin.tar.gz"
+      sha256 "843186aa11bfcda6e0f4bcdabf5a57cf25eb9e8145980d0da3e50065322b34eb"
+    end
+    on_intel do
+      url "https://github.com/panchr/ledger/releases/download/v0.1.0/ledger-v0.1.0-x86_64-apple-darwin.tar.gz"
+      sha256 "a5dc35c554c172069be57582be481bf79f91521cf711b9f1fae4e86119436a18"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/panchr/ledger/releases/download/v0.1.0/ledger-v0.1.0-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "8b01ba5c7e2bbc0be6e105e178d24043a3669f5c5927c047eff0458e63e4ac52"
+    end
+    on_intel do
+      url "https://github.com/panchr/ledger/releases/download/v0.1.0/ledger-v0.1.0-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "0c72de345f0e419cafb5c868ccae67a0939e6d6cc230946ceb42fe1ba4f449d7"
+    end
   end
 
   def install
