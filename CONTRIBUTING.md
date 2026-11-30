@@ -31,9 +31,8 @@ full.
   code comments should read like plain, friendly English. An error says what
   went wrong and, on a `hint:` line, what to do next.
 - **Be fast.** ledger has to stay quick at 100,000 issues. If your change
-  could affect speed, run the benchmarks before and after (see
-  [Performance](README.md#performance)) and put both numbers in the pull
-  request.
+  could affect speed, run the [benchmarks](#benchmarks) before and after, and
+  put both numbers in the pull request.
 
 [CLAUDE.md](CLAUDE.md) has a map of the code and the conventions it follows,
 such as how issue files are written and when output gets colors. It doubles
@@ -60,6 +59,40 @@ The pull request's title says what it does, like a commit subject:
 description explains why the change matters, not just what it changes.
 Pull requests are squash merged, so the title and description become the
 commit message on `main`.
+
+## Benchmarks
+
+```sh
+cargo bench --bench cli        # each command end to end, as a person would feel it
+cargo bench --bench library    # parsing, loading and graph code (criterion)
+
+LEDGER_BENCH_ISSUES=10000 cargo bench --bench cli   # a smaller project
+cargo bench --bench cli -- ready                    # just one command
+```
+
+The first run generates a 100,000-issue project into `target/tmp/` (about 10
+seconds). The generator is deterministic, so numbers compare across commits.
+To poke at a big project by hand:
+
+```sh
+cargo run --release --example generate -- /tmp/big --count 100000
+cd /tmp/big && ledger ready
+```
+
+`LEDGER_TRACE=1` prints how long each step of a command takes, and in an S3
+project every request it sends. `LEDGER_NO_INDEX=1` skips the index and reads
+every file.
+
+## Releasing
+
+Bump `version` in `Cargo.toml`, merge it, then push a matching tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release workflow builds the binaries, publishes the GitHub release, and
+commits the updated Homebrew formula (`Formula/ledger.rb`) to `main`.
 
 ## License
 

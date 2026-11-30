@@ -59,9 +59,9 @@ These come from the project owner and apply to every change.
 ## Performance work
 
 Measure before and after with the benchmarks (they use 100,000 issues by
-default; see the README). The fast frontmatter parser must always agree with
-the full YAML parser: `src/frontmatter.rs` has differential tests, so extend
-them when you touch it.
+default; see CONTRIBUTING.md). The fast frontmatter parser must always agree
+with the full YAML parser: `src/frontmatter.rs` has differential tests, so
+extend them when you touch it.
 
 ## Before you commit
 
